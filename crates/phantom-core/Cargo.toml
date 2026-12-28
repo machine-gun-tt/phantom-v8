@@ -1,0 +1,28 @@
+[package]
+name = "phantom-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["net-rustls", "render-tiny"]
+net-rustls = []
+render-tiny = []
+boring-tls = []
+full-skia = []
+
+[dependencies]
+mathk-sys = { path = "../mathk-sys" }
+v8 = "135"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+slotmap = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+ring = "0.17"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+url = "2"
+tracing = "0.1"

@@ -1,0 +1,14 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "phantom-v8"
+version = "0.1.0"
+requires-python = ">=3.10"
+
+[tool.maturin]
+manifest-path = "crates/phantom-py/Cargo.toml"
+module-name = "phantom_v8._native"
+python-source = "python"
+features = ["pyo3/extension-module"]

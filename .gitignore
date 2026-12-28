@@ -1,0 +1,7 @@
+/target/
+**/*.rs.bk
+*.whl
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
