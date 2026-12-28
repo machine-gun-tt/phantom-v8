@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/mathk-sys",
     "crates/phantom-core",
+    "crates/phantom-net",
     "crates/phantom-py",
 ]
 
