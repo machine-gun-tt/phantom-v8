@@ -1,7 +1,8 @@
-//! Multi-worker-thread `RuntimePool` managing local `IsolateSlot`s and Watchdog.
+//! Multi-worker-thread `RuntimePool` managing local `IsolateSlot`s,
+//! `crossbeam_channel` work-stealing dispatch, and fixed-slot Watchdog.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -14,21 +15,24 @@ use crate::runtime::watchdog::WatchdogState;
 
 /// A job dispatched to a worker thread's `IsolateSlot`.
 struct EvalJob {
-    code: String,
-    profile: DeviceProfile,
+    html: Option<String>,
+    code: Option<String>,
+    profile: Arc<DeviceProfile>,
     reply: oneshot::Sender<Result<String>>,
 }
 
+type WatchEntry = (Arc<WatchdogState>, v8::IsolateHandle);
+type WatchTable = Arc<Mutex<Vec<Option<WatchEntry>>>>;
+
 /// Thread-safe handle to the `RuntimePool`.
 pub struct RuntimePool {
-    tx: std::sync::mpsc::Sender<EvalJob>,
+    tx: Option<crossbeam_channel::Sender<EvalJob>>,
     shutdown: Arc<AtomicBool>,
     workers: Vec<JoinHandle<()>>,
     watchdog: Option<JoinHandle<()>>,
+    #[cfg(test)]
+    watch_table: WatchTable,
 }
-
-type WatchEntry = (Arc<WatchdogState>, v8::IsolateHandle, Duration);
-type WatchList = Arc<std::sync::Mutex<Vec<WatchEntry>>>;
 
 impl RuntimePool {
     /// Spawns `num_workers` worker threads, each owning `slots_per_worker` `IsolateSlot`s,
@@ -36,71 +40,86 @@ impl RuntimePool {
     pub fn new(num_workers: usize, slots_per_worker: usize) -> Result<Self> {
         let num_workers = num_workers.max(1);
         let slots_per_worker = slots_per_worker.max(1);
-        let (tx, rx) = std::sync::mpsc::channel::<EvalJob>();
-        let rx = Arc::new(std::sync::Mutex::new(rx));
+        let (tx, rx) = crossbeam_channel::unbounded::<EvalJob>();
         let shutdown = Arc::new(AtomicBool::new(false));
 
-        let watch_list: WatchList =
-            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let total_slots = num_workers * slots_per_worker;
+        let watch_table: WatchTable = Arc::new(Mutex::new(vec![None; total_slots]));
 
         let mut workers = Vec::with_capacity(num_workers);
         for worker_id in 0..num_workers {
-            let rx = Arc::clone(&rx);
-            let shutdown = Arc::clone(&shutdown);
-            let watch_list = Arc::clone(&watch_list);
+            let rx = rx.clone();
+            let watch_table = Arc::clone(&watch_table);
 
             let handle = thread::Builder::new()
                 .name(format!("phantom-v8-worker-{worker_id}"))
                 .spawn(move || {
                     let default_profile = DeviceProfile::default();
-                    let mut slots: Vec<IsolateSlot> = Vec::with_capacity(slots_per_worker);
-                    for _ in 0..slots_per_worker {
-                        if let Ok(slot) = IsolateSlot::new(&default_profile) {
-                            if let Ok(mut wl) = watch_list.lock() {
-                                wl.push((
-                                    slot.watchdog_state(),
-                                    slot.isolate_handle(),
-                                    default_profile.limits.max_exec_duration,
-                                ));
+                    let mut slots: Vec<Option<IsolateSlot>> = Vec::with_capacity(slots_per_worker);
+                    for local_idx in 0..slots_per_worker {
+                        let global_idx = worker_id * slots_per_worker + local_idx;
+                        match IsolateSlot::new(&default_profile) {
+                            Ok(slot) => {
+                                if let Ok(mut wt) = watch_table.lock() {
+                                    wt[global_idx] =
+                                        Some((slot.watchdog_state(), slot.isolate_handle()));
+                                }
+                                slots.push(Some(slot));
                             }
-                            slots.push(slot);
+                            Err(_) => slots.push(None),
                         }
                     }
 
                     let mut next_slot = 0usize;
-                    while !shutdown.load(Ordering::Acquire) {
-                        let job = {
-                            let Ok(guard) = rx.lock() else {
-                                break;
-                            };
-                            guard.recv_timeout(Duration::from_millis(20))
+                    while let Ok(job) = rx.recv() {
+                        let local_idx = next_slot % slots_per_worker;
+                        next_slot = next_slot.wrapping_add(1);
+                        let global_idx = worker_id * slots_per_worker + local_idx;
+
+                        let need_recreate = match &slots[local_idx] {
+                            Some(s) => {
+                                s.limits().max_heap_size_mib != job.profile.limits.max_heap_size_mib
+                                    || s.limits().heap_escape_hatch_mib
+                                        != job.profile.limits.heap_escape_hatch_mib
+                            }
+                            None => true,
                         };
 
-                        let Ok(job) = job else {
-                            continue;
-                        };
+                        if need_recreate {
+                            slots[local_idx] = None;
+                            if let Ok(new_slot) = IsolateSlot::new(&job.profile) {
+                                if let Ok(mut wt) = watch_table.lock() {
+                                    wt[global_idx] =
+                                        Some((new_slot.watchdog_state(), new_slot.isolate_handle()));
+                                }
+                                slots[local_idx] = Some(new_slot);
+                            }
+                        }
 
-                        if slots.is_empty() {
+                        let Some(slot) = slots[local_idx].as_mut() else {
                             let _ = job.reply.send(Err(EngineError::Internal(
                                 "No isolate slots available".into(),
                             )));
                             continue;
-                        }
+                        };
 
-                        let idx = next_slot % slots.len();
-                        next_slot = next_slot.wrapping_add(1);
-
-                        let res = slots[idx].eval(&job.code, &job.profile);
-                        if slots[idx].needs_rebuild() {
+                        let res = match (&job.html, &job.code) {
+                            (Some(html), after) => {
+                                slot.load_html_stateless(html, after.as_deref(), &job.profile)
+                            }
+                            (None, Some(code)) => slot.eval_stateless(code, &job.profile),
+                            (None, None) => Ok(String::new()),
+                        };
+                        if slot.needs_rebuild() {
+                            slots[local_idx] = None;
                             if let Ok(new_slot) = IsolateSlot::new(&job.profile) {
-                                if let Ok(mut wl) = watch_list.lock() {
-                                    wl.push((
-                                        new_slot.watchdog_state(),
-                                        new_slot.isolate_handle(),
-                                        job.profile.limits.max_exec_duration,
-                                    ));
+                                if let Ok(mut wt) = watch_table.lock() {
+                                    wt[global_idx] =
+                                        Some((new_slot.watchdog_state(), new_slot.isolate_handle()));
                                 }
-                                slots[idx] = new_slot;
+                                slots[local_idx] = Some(new_slot);
+                            } else if let Ok(mut wt) = watch_table.lock() {
+                                wt[global_idx] = None;
                             }
                         }
                         let _ = job.reply.send(res);
@@ -112,15 +131,16 @@ impl RuntimePool {
         }
 
         let wd_shutdown = Arc::clone(&shutdown);
-        let wd_list = Arc::clone(&watch_list);
+        let wd_table = Arc::clone(&watch_table);
         let watchdog = thread::Builder::new()
             .name("phantom-v8-watchdog".into())
             .spawn(move || {
                 while !wd_shutdown.load(Ordering::Acquire) {
-                    thread::sleep(Duration::from_millis(10));
-                    if let Ok(list) = wd_list.lock() {
-                        for (state, handle, limit) in list.iter() {
-                            if !state.was_terminated() && state.active_elapsed() > *limit {
+                    thread::sleep(Duration::from_millis(5));
+                    if let Ok(table) = wd_table.lock() {
+                        for entry in table.iter().flatten() {
+                            let (state, handle) = entry;
+                            if !state.was_terminated() && state.is_expired() {
                                 state.mark_terminated();
                                 handle.terminate_execution();
                             }
@@ -131,23 +151,50 @@ impl RuntimePool {
             .ok();
 
         Ok(Self {
-            tx,
+            tx: Some(tx),
             shutdown,
             workers,
             watchdog,
+            #[cfg(test)]
+            watch_table,
         })
     }
 
     /// Evaluates JavaScript asynchronously on the pool and awaits the result.
     pub async fn eval_async(&self, code: String, profile: DeviceProfile) -> Result<String> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(EvalJob {
-                code,
-                profile,
-                reply: reply_tx,
-            })
-            .map_err(|_| EngineError::Cancelled)?;
+        let Some(tx) = &self.tx else {
+            return Err(EngineError::SessionClosed);
+        };
+        tx.send(EvalJob {
+            html: None,
+            code: Some(code),
+            profile: Arc::new(profile),
+            reply: reply_tx,
+        })
+        .map_err(|_| EngineError::Cancelled)?;
+
+        reply_rx.await.map_err(|_| EngineError::Cancelled)?
+    }
+
+    /// Loads HTML with streaming `<script>` execution and optional trailing JS evaluation.
+    pub async fn load_html_async(
+        &self,
+        html: String,
+        after_js: Option<String>,
+        profile: DeviceProfile,
+    ) -> Result<String> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let Some(tx) = &self.tx else {
+            return Err(EngineError::SessionClosed);
+        };
+        tx.send(EvalJob {
+            html: Some(html),
+            code: after_js,
+            profile: Arc::new(profile),
+            reply: reply_tx,
+        })
+        .map_err(|_| EngineError::Cancelled)?;
 
         reply_rx.await.map_err(|_| EngineError::Cancelled)?
     }
@@ -156,6 +203,8 @@ impl RuntimePool {
 impl Drop for RuntimePool {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
+        // Drop sender immediately so all workers unblock from `rx.recv()` with zero delay.
+        self.tx.take();
         for w in self.workers.drain(..) {
             let _ = w.join();
         }
@@ -169,7 +218,8 @@ impl Drop for RuntimePool {
 #[allow(clippy::unwrap_used, clippy::field_reassign_with_default)]
 mod tests {
     use super::*;
-    use crate::profile::{OsKind, SecurityLimits};
+    use crate::limits::SecurityLimits;
+    use crate::profile::OsKind;
 
     #[tokio::test]
     async fn test_m1_webidl_compliance_matrix() {
@@ -189,11 +239,14 @@ mod tests {
                 let invErr = '';
                 try { desc.get.call({}); } catch (e) { invErr = e.message; }
 
+                const wpHidden = typeof WindowProperties === 'undefined';
+                const wpProto = Object.getPrototypeOf(Window.prototype);
                 const chain =
-                    Object.getPrototypeOf(Window.prototype) === WindowProperties.prototype &&
-                    Object.getPrototypeOf(WindowProperties.prototype) === EventTarget.prototype;
+                    wpProto !== null &&
+                    wpProto[Symbol.toStringTag] === 'WindowProperties' &&
+                    Object.getPrototypeOf(wpProto) === EventTarget.prototype;
 
-                return JSON.stringify({ own, getterName, getterProto: String(getterProto), ctorErr, invErr, chain });
+                return JSON.stringify({ own, getterName, getterProto: String(getterProto), ctorErr, invErr, wpHidden, chain });
             })()
         "#;
 
@@ -204,33 +257,61 @@ mod tests {
         assert_eq!(v["getterProto"], "undefined");
         assert_eq!(v["ctorErr"], "Illegal constructor");
         assert_eq!(v["invErr"], "Illegal invocation");
+        assert_eq!(v["wpHidden"], true);
         assert_eq!(v["chain"], true);
     }
 
     #[tokio::test]
-    async fn test_m1_infinite_loop_killed_without_harming_sibling_slot() {
+    async fn test_step2_consecutive_syntax_errors_do_not_corrupt_isolate_stack() {
+        let pool = RuntimePool::new(1, 2).unwrap();
+        let profile = DeviceProfile::default();
+
+        for _ in 0..10 {
+            let err = pool
+                .eval_async("function ( { broken".to_string(), profile.clone())
+                .await
+                .unwrap_err();
+            assert!(matches!(err, EngineError::JsException(_)), "got: {err:?}");
+        }
+
+        let ok = pool.eval_async("21 * 2".to_string(), profile).await.unwrap();
+        assert_eq!(ok, "42");
+    }
+
+    #[tokio::test]
+    async fn test_step2_infinite_loop_100ms_exact_timeout() {
         let pool = RuntimePool::new(1, 2).unwrap();
         let mut profile = DeviceProfile::default();
-        profile.limits.max_exec_duration = Duration::from_millis(100);
+        profile.limits.max_script_cpu_ms = 100;
 
+        let t0 = std::time::Instant::now();
         let err = pool
             .eval_async("while(true){}".to_string(), profile.clone())
             .await
             .unwrap_err();
-        assert!(matches!(err, EngineError::Timeout(_)), "got: {err:?}");
+        let elapsed = t0.elapsed();
 
-        // Sibling slot on the same worker thread must still work
+        assert!(
+            matches!(err, EngineError::Timeout(100)),
+            "expected Timeout(100), got: {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(350),
+            "watchdog took too long: {elapsed:?}"
+        );
+
         let ok = pool.eval_async("40 + 2".to_string(), profile).await.unwrap();
         assert_eq!(ok, "42");
     }
 
     #[tokio::test]
-    async fn test_m1_heap_limit_escape_hatch_and_rebuild() {
+    async fn test_step2_heap_limit_16mb_exact_oom_and_no_watchlist_bloat() {
         let pool = RuntimePool::new(1, 1).unwrap();
         let mut profile = DeviceProfile::default();
         profile.limits = SecurityLimits {
-            max_heap_bytes: 16 * 1024 * 1024,
-            heap_escape_hatch_bytes: 32 * 1024 * 1024,
+            max_heap_size_mib: 16,
+            heap_escape_hatch_mib: 32,
+            max_script_cpu_ms: 10_000,
             ..SecurityLimits::default()
         };
 
@@ -240,13 +321,39 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(err, EngineError::OutOfMemory | EngineError::Timeout(_)),
-            "expected OOM or Timeout, got: {err:?}"
+            matches!(err, EngineError::OutOfMemory),
+            "expected exact OutOfMemory, got: {err:?}"
         );
 
-        // Slot must have been rebuilt and be healthy
+        let table_len = pool.watch_table.lock().unwrap().len();
+        assert_eq!(table_len, 1, "WatchTable must not bloat on slot rebuild");
+
         let ok = pool.eval_async("'healthy'".to_string(), profile).await.unwrap();
         assert_eq!(ok, "healthy");
+    }
+
+    #[tokio::test]
+    async fn test_step2_stateless_cross_request_isolation() {
+        let pool = RuntimePool::new(1, 1).unwrap();
+        let profile = DeviceProfile::default();
+
+        pool.eval_async(
+            "window.__leak = 123; Array.prototype.evil = 1; 'ok'".to_string(),
+            profile.clone(),
+        )
+        .await
+        .unwrap();
+
+        let check = pool
+            .eval_async(
+                "JSON.stringify({ leak: typeof window.__leak, evil: typeof [].evil })".to_string(),
+                profile,
+            )
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&check).unwrap();
+        assert_eq!(v["leak"], "undefined");
+        assert_eq!(v["evil"], "undefined");
     }
 
     #[tokio::test]

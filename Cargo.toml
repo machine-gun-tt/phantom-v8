@@ -3,7 +3,6 @@ resolver = "2"
 members = [
     "crates/mathk-sys",
     "crates/phantom-core",
-    "crates/phantom-net",
     "crates/phantom-py",
 ]
 
@@ -11,7 +10,6 @@ members = [
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-repository = "https://github.com/machine-gun-tt/phantom-v8"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

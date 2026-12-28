@@ -1,6 +1,7 @@
-//! Device profile, OS fingerprint, clock mode, and security limits.
+//! Device profile and OS fingerprint configuration.
 
-use std::time::Duration;
+use crate::clock::ClockMode;
+use crate::limits::SecurityLimits;
 
 /// Target operating system family for Snapshot grouping and navigator/platform identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -25,43 +26,6 @@ impl OsKind {
     }
 }
 
-/// Deterministic or real-time clock mode for `Date.now()` / `performance.now()`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ClockMode {
-    /// Real wall-clock time.
-    Realtime,
-    /// Fixed/stepped virtual clock starting at `base_epoch_ms`.
-    Virtual { base_epoch_ms: i64 },
-}
-
-/// Hard resource and security limits enforced per Isolate / Session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SecurityLimits {
-    /// Maximum V8 managed heap size in bytes (e.g. 128 MiB).
-    pub max_heap_bytes: usize,
-    /// One-shot `+32 MiB` escape hatch granted by `near_heap_limit_callback`
-    /// so V8 can unwind cleanly instead of calling `abort()`.
-    pub heap_escape_hatch_bytes: usize,
-    /// Maximum off-heap `ArrayBuffer` allocation in bytes (default 64 MiB).
-    pub max_array_buffer_bytes: usize,
-    /// Maximum JS execution time per evaluation (excluding suspended sync I/O).
-    pub max_exec_duration: Duration,
-    /// Maximum DOM nodes allowed in a single document.
-    pub max_dom_nodes: usize,
-}
-
-impl Default for SecurityLimits {
-    fn default() -> Self {
-        Self {
-            max_heap_bytes: 128 * 1024 * 1024,
-            heap_escape_hatch_bytes: 32 * 1024 * 1024,
-            max_array_buffer_bytes: 64 * 1024 * 1024,
-            max_exec_duration: Duration::from_millis(5_000),
-            max_dom_nodes: 50_000,
-        }
-    }
-}
-
 /// Per-session browser/device fingerprint profile.
 #[derive(Debug, Clone)]
 pub struct DeviceProfile {
@@ -77,6 +41,8 @@ pub struct DeviceProfile {
     pub screen_height: u32,
     pub color_depth: u32,
     pub device_pixel_ratio: f64,
+    pub seed: u64,
+    pub trace_mode: bool,
     pub clock_mode: ClockMode,
     pub limits: SecurityLimits,
 }
@@ -96,7 +62,9 @@ impl Default for DeviceProfile {
             screen_height: 1080,
             color_depth: 24,
             device_pixel_ratio: 1.0,
-            clock_mode: ClockMode::Realtime,
+            seed: 0x5048_414E_544F_4D31,
+            trace_mode: false,
+            clock_mode: ClockMode::RealTimeCompensated,
             limits: SecurityLimits::default(),
         }
     }

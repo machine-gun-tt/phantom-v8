@@ -43,12 +43,13 @@ fn test_storage_quota_5mb() {
 fn test_session_clock_virtual_and_wall() {
     let vclock = SessionClock::new(ClockMode::DeterministicVirtual {
         start_epoch_ms: 1_700_000_000_000,
+        seed: 42,
     });
     assert_eq!(vclock.now_ms(), 1_700_000_000_000);
     vclock.advance(250);
     assert_eq!(vclock.now_ms(), 1_700_000_000_250);
 
-    let wclock = SessionClock::new(ClockMode::WallClock);
+    let wclock = SessionClock::new(ClockMode::RealTimeCompensated);
     assert!(wclock.now_ms() > 1_700_000_000_000);
 }
 

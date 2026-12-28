@@ -35,3 +35,9 @@ pub fn subtle_hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
     let k = hmac::Key::new(hmac::HMAC_SHA256, key);
     hmac::sign(&k, data).as_ref().to_vec()
 }
+
+/// Verify HMAC-SHA256 (`crypto.subtle.verify("HMAC", ...)`).
+pub fn subtle_hmac_sha256_verify(key: &[u8], data: &[u8], sig: &[u8]) -> bool {
+    let k = hmac::Key::new(hmac::HMAC_SHA256, key);
+    hmac::verify(&k, data, sig).is_ok()
+}

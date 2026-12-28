@@ -1,7 +1,7 @@
 use std::cell::RefCell;
-use std::collections::VecDeque;
 
 use html5ever::tokenizer::{
+    states::{Rawtext, ScriptData},
     BufferQueue, Tag, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts,
     TokenizerResult,
 };
@@ -9,7 +9,11 @@ use tendril::StrTendril;
 
 use super::{DomArena, NodeData, NodeKey};
 
-/// Streaming HTML parser supporting `<script>` pause/resume and `document.write()` inline insertion.
+const MAX_DOM_NODES: usize = 50_000;
+const MAX_DOM_DEPTH: usize = 256;
+
+/// Streaming HTML parser supporting `<script>` pause/resume, `RawKind::ScriptData`,
+/// safe `EndTag` stack matching, and `document.write()` inline insertion.
 pub struct StreamingHtmlParser {
     tokenizer: Tokenizer<ArenaSink>,
     input_queue: BufferQueue,
@@ -55,14 +59,24 @@ impl TokenSink for ArenaSink {
                     .map(|a| (a.name.local.as_ref().to_string(), a.value.to_string()))
                     .collect();
                 let parent = self.current_parent();
+                let depth = self.open_elements.borrow().len();
                 let elem = {
                     let mut arena = self.arena.borrow_mut();
+                    if arena.nodes.len() >= MAX_DOM_NODES || depth >= MAX_DOM_DEPTH {
+                        return TokenSinkResult::Continue;
+                    }
                     let k = arena.create_element(&tag_name, attr_vec);
                     arena.append_child(parent, k);
                     k
                 };
                 if !self_closing && !is_void_element(&tag_name) {
                     self.open_elements.borrow_mut().push(elem);
+                    if tag_name == "script" {
+                        return TokenSinkResult::RawData(ScriptData);
+                    }
+                    if tag_name == "style" {
+                        return TokenSinkResult::RawData(Rawtext);
+                    }
                 }
                 TokenSinkResult::Continue
             }
@@ -76,18 +90,20 @@ impl TokenSink for ArenaSink {
                 {
                     let mut stack = self.open_elements.borrow_mut();
                     let arena = self.arena.borrow();
-                    while stack.len() > 1 {
-                        if let Some(top) = stack.pop() {
-                            if let Some(node) = arena.nodes.get(top) {
-                                if let NodeData::Element { tag_name: t, .. } = &node.data {
-                                    if t == &tag_name {
-                                        if t == "script" {
-                                            popped_script = Some(top);
-                                        }
-                                        break;
-                                    }
-                                }
-                            }
+                    // Scan open_elements[1..] first so orphan closing tags (e.g. </span>)
+                    // never pop <body> or <html>.
+                    let match_pos = stack[1..].iter().rposition(|&k| {
+                        matches!(
+                            arena.nodes.get(k).map(|n| &n.data),
+                            Some(NodeData::Element { tag_name: t, .. }) if t == &tag_name
+                        )
+                    });
+                    if let Some(rel_idx) = match_pos {
+                        let abs_idx = rel_idx + 1;
+                        let closed = stack[abs_idx];
+                        stack.truncate(abs_idx);
+                        if tag_name == "script" {
+                            popped_script = Some(closed);
                         }
                     }
                 }
@@ -99,15 +115,19 @@ impl TokenSink for ArenaSink {
             Token::CharacterTokens(text) => {
                 let parent = self.current_parent();
                 let mut arena = self.arena.borrow_mut();
-                let text_node = arena.create_text(text.as_ref());
-                arena.append_child(parent, text_node);
+                if arena.nodes.len() < MAX_DOM_NODES {
+                    let text_node = arena.create_text(text.as_ref());
+                    arena.append_child(parent, text_node);
+                }
                 TokenSinkResult::Continue
             }
             Token::CommentToken(text) => {
                 let parent = self.current_parent();
                 let mut arena = self.arena.borrow_mut();
-                let comment_node = arena.create_comment(text.as_ref());
-                arena.append_child(parent, comment_node);
+                if arena.nodes.len() < MAX_DOM_NODES {
+                    let comment_node = arena.create_comment(text.as_ref());
+                    arena.append_child(parent, comment_node);
+                }
                 TokenSinkResult::Continue
             }
             _ => TokenSinkResult::Continue,
@@ -185,6 +205,16 @@ impl StreamingHtmlParser {
         f(&arena)
     }
 
+    /// Temporarily takes the `DomArena` out of the parser (leaving a placeholder).
+    pub fn take_arena(&self) -> DomArena {
+        std::mem::take(&mut *self.tokenizer.sink.arena.borrow_mut())
+    }
+
+    /// Restores the `DomArena` back into the parser.
+    pub fn put_arena(&self, arena: DomArena) {
+        *self.tokenizer.sink.arena.borrow_mut() = arena;
+    }
+
     /// Consume parser and return the completed `DomArena`.
     pub fn into_arena(self) -> DomArena {
         self.tokenizer.sink.arena.into_inner()
@@ -197,12 +227,10 @@ where
     F: FnMut(&StreamingHtmlParser, NodeKey),
 {
     let parser = StreamingHtmlParser::new(html);
-    let mut _seen = VecDeque::<NodeKey>::new();
     while let ParseStep::Script(script_node) = parser.step() {
         parser.with_arena_mut(|a| a.current_script = Some(script_node));
         on_script(&parser, script_node);
         parser.with_arena_mut(|a| a.current_script = None);
-        _seen.push_back(script_node);
     }
     parser.into_arena()
 }

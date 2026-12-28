@@ -24,7 +24,7 @@ pub fn ensure_v8_initialized() {
 #[derive(Debug)]
 pub struct BoundedArrayBufferState {
     allocated: AtomicUsize,
-    limit: usize,
+    limit: AtomicUsize,
 }
 
 impl BoundedArrayBufferState {
@@ -32,7 +32,7 @@ impl BoundedArrayBufferState {
     pub fn new(limit: usize) -> Arc<Self> {
         Arc::new(Self {
             allocated: AtomicUsize::new(0),
-            limit,
+            limit: AtomicUsize::new(limit),
         })
     }
 
@@ -43,16 +43,22 @@ impl BoundedArrayBufferState {
 
     /// Returns the configured byte limit.
     pub fn limit_bytes(&self) -> usize {
-        self.limit
+        self.limit.load(Ordering::Relaxed)
+    }
+
+    /// Updates the off-heap byte limit dynamically.
+    pub fn set_limit_bytes(&self, new_limit: usize) {
+        self.limit.store(new_limit, Ordering::Relaxed);
     }
 
     fn try_reserve(&self, len: usize) -> bool {
+        let limit = self.limit.load(Ordering::Relaxed);
         let mut current = self.allocated.load(Ordering::Relaxed);
         loop {
             let Some(next) = current.checked_add(len) else {
                 return false;
             };
-            if next > self.limit {
+            if next > limit {
                 return false;
             }
             match self.allocated.compare_exchange_weak(

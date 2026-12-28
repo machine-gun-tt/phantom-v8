@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 pub struct WatchdogState {
     /// Epoch-relative start time in microseconds (0 = idle).
     exec_start_us: AtomicU64,
+    /// Per-execution CPU budget in microseconds.
+    budget_us: AtomicU64,
     /// Accumulated suspended microseconds (e.g. during sync XHR).
     suspended_us: AtomicU64,
     /// Whether the isolate is currently inside a sync I/O suspension.
@@ -27,6 +29,7 @@ impl WatchdogState {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             exec_start_us: AtomicU64::new(0),
+            budget_us: AtomicU64::new(5_000_000),
             suspended_us: AtomicU64::new(0),
             io_suspended: AtomicBool::new(false),
             terminated: AtomicBool::new(false),
@@ -35,14 +38,28 @@ impl WatchdogState {
         })
     }
 
-    /// Marks the start of a JS evaluation.
-    pub fn begin_exec(&self) {
+    /// Marks the start of a JS evaluation with the given CPU budget.
+    pub fn begin_exec(&self, budget: Duration) {
         self.terminated.store(false, Ordering::Release);
         self.heap_limit_hit.store(false, Ordering::Release);
         self.suspended_us.store(0, Ordering::Release);
         self.io_suspended.store(false, Ordering::Release);
+        self.budget_us
+            .store(budget.as_micros() as u64, Ordering::Release);
         let now_us = self.origin.elapsed().as_micros() as u64;
         self.exec_start_us.store(now_us.max(1), Ordering::Release);
+    }
+
+    /// Returns `true` if the current execution has exceeded its CPU budget.
+    pub fn is_expired(&self) -> bool {
+        let start = self.exec_start_us.load(Ordering::Acquire);
+        if start == 0 || self.io_suspended.load(Ordering::Acquire) {
+            return false;
+        }
+        let budget = self.budget_us.load(Ordering::Acquire);
+        let now = self.origin.elapsed().as_micros() as u64;
+        let suspended = self.suspended_us.load(Ordering::Acquire);
+        now.saturating_sub(start).saturating_sub(suspended) > budget
     }
 
     /// Marks the end of a JS evaluation.

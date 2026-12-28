@@ -1,0 +1,30 @@
+{
+  "interfaces": {
+    "Navigator": {
+      "readonly_props": {
+        "cookieEnabled": true,
+        "onLine": true,
+        "pdfViewerEnabled": true,
+        "webdriver": false,
+        "appCodeName": "Mozilla",
+        "appName": "Netscape",
+        "product": "Gecko",
+        "productSub": "20030107",
+        "vendor": "Google Inc.",
+        "vendorSub": ""
+      }
+    },
+    "Screen": {
+      "readonly_props": {
+        "pixelDepth": 24
+      }
+    },
+    "Window": {
+      "readonly_props": {
+        "isSecureContext": true,
+        "origin": "null",
+        "closed": false
+      }
+    }
+  }
+}

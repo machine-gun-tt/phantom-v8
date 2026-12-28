@@ -10,7 +10,7 @@ fn main() {
         build
             .flag("/fp:strict")
             .flag("/O2")
-            .flag("/W3")
+            .warnings(false)
             .define("_CRT_SECURE_NO_WARNINGS", None);
     } else {
         build

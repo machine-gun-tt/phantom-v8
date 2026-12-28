@@ -1,9 +1,8 @@
 #![allow(clippy::expect_used)]
 
 use bytes::Bytes;
-use phantom_net::{
-    CassetteTransport, CookieJar, IoSuspendGuard, NetError, NetRequest, NetResponse, Transport,
-};
+use phantom_core::net::{CassetteTransport, CookieJar, NetError, NetRequest, NetResponse, Transport};
+use phantom_core::runtime::watchdog::{IoSuspendGuard, WatchdogState};
 use tokio_util::sync::CancellationToken;
 
 #[tokio::test]
@@ -90,11 +89,14 @@ fn test_cookie_jar_domain_and_path() {
 }
 
 #[test]
-fn test_io_suspend_guard_accumulates_ms() {
-    let mut suspended_ms = 0u64;
+fn test_io_suspend_guard_pauses_watchdog_elapsed() {
+    let state = WatchdogState::new();
+    state.begin_exec(std::time::Duration::from_secs(5));
     {
-        let _guard = IoSuspendGuard::new(&mut suspended_ms);
-        std::thread::sleep(std::time::Duration::from_millis(15));
+        let _guard = IoSuspendGuard::new(std::sync::Arc::clone(&state));
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        assert_eq!(state.active_elapsed(), std::time::Duration::ZERO);
     }
-    assert!(suspended_ms >= 10);
+    assert!(state.active_elapsed() < std::time::Duration::from_millis(15));
+    state.end_exec();
 }

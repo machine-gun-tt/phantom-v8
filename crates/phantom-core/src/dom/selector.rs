@@ -1,15 +1,16 @@
-use super::{DomArena, NodeData, NodeKey};
+use super::{DomArena, DomNode, NodeData, NodeKey};
 
-/// Simple, fast CSS3 selector matcher supporting tag, `#id`, `.class`, `[attr]`, `[attr=val]`,
-/// descendant (` `), and child (`>`) combinators.
+/// Query the first matching descendant element in document order.
 pub fn query_selector(arena: &DomArena, root: NodeKey, selector: &str) -> Option<NodeKey> {
     query_selector_all(arena, root, selector).into_iter().next()
 }
 
-/// Return all matching descendant `NodeKey`s in document order.
+/// Query all matching descendant elements in document order.
+/// Supports tag, `#id`, `.class`, `[attr]`, `[attr=val]`, `[attr^=val]`, `[attr$=val]`,
+/// `[attr*=val]`, `:not(...)`, `:nth-child(...)`, and ` `, `>`, `+`, `~` combinators.
 pub fn query_selector_all(arena: &DomArena, root: NodeKey, selector: &str) -> Vec<NodeKey> {
-    let groups: Vec<Vec<SimpleSelector>> = selector
-        .split(',')
+    let groups: Vec<Vec<SimpleSelector>> = split_quote_aware(selector, ',')
+        .into_iter()
         .map(|s| parse_complex_selector(s.trim()))
         .filter(|g| !g.is_empty())
         .collect();
@@ -17,28 +18,48 @@ pub fn query_selector_all(arena: &DomArena, root: NodeKey, selector: &str) -> Ve
         return Vec::new();
     }
     let mut out = Vec::new();
-    collect_matches(arena, root, &groups, &mut out);
+    let mut stack = Vec::new();
+    push_children_rev(arena, root, &mut stack);
+    while let Some(node) = stack.pop() {
+        if matches!(
+            arena.nodes.get(node).map(|n| &n.data),
+            Some(NodeData::Element { .. })
+        ) && groups.iter().any(|g| matches_chain(arena, node, g))
+        {
+            out.push(node);
+        }
+        push_children_rev(arena, node, &mut stack);
+    }
     out
 }
 
-fn collect_matches(
-    arena: &DomArena,
-    node: NodeKey,
-    groups: &[Vec<SimpleSelector>],
-    out: &mut Vec<NodeKey>,
-) {
-    let mut cur = arena.nodes.get(node).and_then(|n| n.first_child);
-    while let Some(child) = cur {
-        if matches!(
-            arena.nodes.get(child).map(|n| &n.data),
-            Some(NodeData::Element { .. })
-        ) && groups.iter().any(|g| matches_chain(arena, child, g))
-        {
-            out.push(child);
-        }
-        collect_matches(arena, child, groups, out);
-        cur = arena.nodes.get(child).and_then(|n| n.next_sibling);
+fn push_children_rev(arena: &DomArena, parent: NodeKey, stack: &mut Vec<NodeKey>) {
+    let mut children = Vec::new();
+    let mut cur = arena.nodes.get(parent).and_then(|n| n.first_child);
+    while let Some(c) = cur {
+        children.push(c);
+        cur = arena.nodes.get(c).and_then(|cn| cn.next_sibling);
     }
+    for c in children.into_iter().rev() {
+        stack.push(c);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Combinator {
+    Descendant,
+    Child,
+    AdjacentSibling,
+    GeneralSibling,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttrOp {
+    Exists,
+    Equals,
+    StartsWith,
+    EndsWith,
+    Contains,
 }
 
 #[derive(Debug, Clone)]
@@ -46,22 +67,130 @@ struct SimpleSelector {
     tag: Option<String>,
     id: Option<String>,
     classes: Vec<String>,
-    attrs: Vec<(String, Option<String>)>,
-    direct_child: bool,
+    attrs: Vec<(String, AttrOp, String)>,
+    not_inner: Vec<SimpleSelector>,
+    nth_child: Option<usize>,
+    combinator: Combinator,
+}
+
+fn split_quote_aware(input: &str, delim: char) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    for ch in input.chars() {
+        if let Some(q) = quote {
+            cur.push(ch);
+            if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => {
+                quote = Some(ch);
+                cur.push(ch);
+            }
+            '(' => {
+                paren_depth += 1;
+                cur.push(ch);
+            }
+            ')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                cur.push(ch);
+            }
+            '[' => {
+                bracket_depth += 1;
+                cur.push(ch);
+            }
+            ']' => {
+                bracket_depth = bracket_depth.saturating_sub(1);
+                cur.push(ch);
+            }
+            c if c == delim && paren_depth == 0 && bracket_depth == 0 => {
+                out.push(std::mem::take(&mut cur));
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn tokenize_complex(input: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+
+    for ch in input.chars() {
+        if let Some(q) = quote {
+            cur.push(ch);
+            if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => {
+                quote = Some(ch);
+                cur.push(ch);
+            }
+            '(' => {
+                paren_depth += 1;
+                cur.push(ch);
+            }
+            ')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                cur.push(ch);
+            }
+            '[' => {
+                bracket_depth += 1;
+                cur.push(ch);
+            }
+            ']' => {
+                bracket_depth = bracket_depth.saturating_sub(1);
+                cur.push(ch);
+            }
+            c if (c.is_whitespace() || matches!(c, '>' | '+' | '~'))
+                && paren_depth == 0
+                && bracket_depth == 0 =>
+            {
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                }
+                if !c.is_whitespace() {
+                    tokens.push(c.to_string());
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
 }
 
 fn parse_complex_selector(input: &str) -> Vec<SimpleSelector> {
     let mut parts = Vec::new();
-    let mut next_direct = false;
-    for token in input.split_whitespace() {
-        if token == ">" {
-            next_direct = true;
-            continue;
+    let mut next_comb = Combinator::Descendant;
+    for token in tokenize_complex(input) {
+        match token.as_str() {
+            ">" => next_comb = Combinator::Child,
+            "+" => next_comb = Combinator::AdjacentSibling,
+            "~" => next_comb = Combinator::GeneralSibling,
+            t => {
+                let mut sel = parse_compound(t);
+                sel.combinator = next_comb;
+                next_comb = Combinator::Descendant;
+                parts.push(sel);
+            }
         }
-        let mut sel = parse_compound(token);
-        sel.direct_child = next_direct;
-        next_direct = false;
-        parts.push(sel);
     }
     parts
 }
@@ -72,35 +201,57 @@ fn parse_compound(token: &str) -> SimpleSelector {
         id: None,
         classes: Vec::new(),
         attrs: Vec::new(),
-        direct_child: false,
+        not_inner: Vec::new(),
+        nth_child: None,
+        combinator: Combinator::Descendant,
     };
     let mut rest = token;
     while !rest.is_empty() {
         if let Some(after_hash) = rest.strip_prefix('#') {
             let end = after_hash
-                .find(['.', '[', '#'])
+                .find(['.', '[', '#', ':'])
                 .unwrap_or(after_hash.len());
             sel.id = Some(after_hash[..end].to_string());
             rest = &after_hash[end..];
         } else if let Some(after_dot) = rest.strip_prefix('.') {
-            let end = after_dot.find(['.', '[', '#']).unwrap_or(after_dot.len());
+            let end = after_dot
+                .find(['.', '[', '#', ':'])
+                .unwrap_or(after_dot.len());
             sel.classes.push(after_dot[..end].to_string());
             rest = &after_dot[end..];
         } else if let Some(after_br) = rest.strip_prefix('[') {
-            if let Some(close) = after_br.find(']') {
+            if let Some(close) = find_matching_delim(after_br, '[', ']') {
                 let inner = &after_br[..close];
-                if let Some((k, v)) = inner.split_once('=') {
-                    let val = v.trim().trim_matches('"').trim_matches('\'').to_string();
-                    sel.attrs.push((k.trim().to_string(), Some(val)));
-                } else {
-                    sel.attrs.push((inner.trim().to_string(), None));
+                if let Some((k, op, v)) = parse_attr_expr(inner) {
+                    sel.attrs.push((k, op, v));
                 }
                 rest = &after_br[close + 1..];
             } else {
                 break;
             }
+        } else if let Some(after_colon) = rest.strip_prefix(':') {
+            if let Some(inner_start) = after_colon.strip_prefix("not(") {
+                if let Some(close) = find_matching_delim(inner_start, '(', ')') {
+                    sel.not_inner.push(parse_compound(&inner_start[..close]));
+                    rest = &inner_start[close + 1..];
+                    continue;
+                }
+            }
+            if let Some(inner_start) = after_colon.strip_prefix("nth-child(") {
+                if let Some(close) = find_matching_delim(inner_start, '(', ')') {
+                    if let Ok(n) = inner_start[..close].trim().parse::<usize>() {
+                        sel.nth_child = Some(n);
+                    }
+                    rest = &inner_start[close + 1..];
+                    continue;
+                }
+            }
+            let end = after_colon
+                .find(['.', '[', '#', ':'])
+                .unwrap_or(after_colon.len());
+            rest = &after_colon[end..];
         } else {
-            let end = rest.find(['.', '[', '#']).unwrap_or(rest.len());
+            let end = rest.find(['.', '[', '#', ':']).unwrap_or(rest.len());
             let tag = &rest[..end];
             if tag != "*" && !tag.is_empty() {
                 sel.tag = Some(tag.to_ascii_lowercase());
@@ -109,6 +260,45 @@ fn parse_compound(token: &str) -> SimpleSelector {
         }
     }
     sel
+}
+
+fn find_matching_delim(s: &str, open: char, close: char) -> Option<usize> {
+    let mut depth = 1usize;
+    let mut quote: Option<char> = None;
+    for (idx, ch) in s.char_indices() {
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+        } else if ch == open {
+            depth += 1;
+        } else if ch == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
+fn parse_attr_expr(inner: &str) -> Option<(String, AttrOp, String)> {
+    for (sep, op) in [
+        ("^=", AttrOp::StartsWith),
+        ("$=", AttrOp::EndsWith),
+        ("*=", AttrOp::Contains),
+        ("=", AttrOp::Equals),
+    ] {
+        if let Some((k, v)) = inner.split_once(sep) {
+            let val = v.trim().trim_matches('"').trim_matches('\'').to_string();
+            return Some((k.trim().to_string(), op, val));
+        }
+    }
+    Some((inner.trim().to_string(), AttrOp::Exists, String::new()))
 }
 
 fn matches_chain(arena: &DomArena, node: NodeKey, chain: &[SimpleSelector]) -> bool {
@@ -121,20 +311,60 @@ fn matches_chain(arena: &DomArena, node: NodeKey, chain: &[SimpleSelector]) -> b
     if prefix.is_empty() {
         return true;
     }
-    if last.direct_child {
-        if let Some(parent) = arena.nodes.get(node).and_then(|n| n.parent) {
-            return matches_chain(arena, parent, prefix);
+    match last.combinator {
+        Combinator::Child => arena
+            .nodes
+            .get(node)
+            .and_then(|n| n.parent)
+            .is_some_and(|p| matches_chain(arena, p, prefix)),
+        Combinator::Descendant => {
+            let mut cur = arena.nodes.get(node).and_then(|n| n.parent);
+            while let Some(p) = cur {
+                if matches_chain(arena, p, prefix) {
+                    return true;
+                }
+                cur = arena.nodes.get(p).and_then(|n| n.parent);
+            }
+            false
         }
-        return false;
+        Combinator::AdjacentSibling => {
+            prev_element_sibling(arena, node).is_some_and(|p| matches_chain(arena, p, prefix))
+        }
+        Combinator::GeneralSibling => {
+            let mut cur = prev_element_sibling(arena, node);
+            while let Some(p) = cur {
+                if matches_chain(arena, p, prefix) {
+                    return true;
+                }
+                cur = prev_element_sibling(arena, p);
+            }
+            false
+        }
     }
-    let mut cur = arena.nodes.get(node).and_then(|n| n.parent);
+}
+
+fn prev_element_sibling(arena: &DomArena, node: NodeKey) -> Option<NodeKey> {
+    let mut cur = arena.nodes.get(node).and_then(|n| n.prev_sibling);
+    while let Some(k) = cur {
+        if matches!(
+            arena.nodes.get(k).map(|n| &n.data),
+            Some(NodeData::Element { .. })
+        ) {
+            return Some(k);
+        }
+        cur = arena.nodes.get(k).and_then(|n| n.prev_sibling);
+    }
+    None
+}
+
+fn element_child_index(arena: &DomArena, node: NodeKey) -> usize {
+    let mut idx = 1usize;
+    let mut cur = prev_element_sibling(arena, node);
     while let Some(p) = cur {
-        if matches_chain(arena, p, prefix) {
-            return true;
-        }
-        cur = arena.nodes.get(p).and_then(|n| n.parent);
+        idx += 1;
+        cur = prev_element_sibling(arena, p);
     }
-    false
+    idx
 }
 
 fn matches_simple(arena: &DomArena, node: NodeKey, sel: &SimpleSelector) -> bool {
@@ -167,22 +397,32 @@ fn matches_simple(arena: &DomArena, node: NodeKey, sel: &SimpleSelector) -> bool
             }
         }
     }
-    for (k, expected) in &sel.attrs {
-        match attributes
+    for (k, op, expected) in &sel.attrs {
+        let actual = attributes
             .iter()
             .find(|(ak, _)| ak.eq_ignore_ascii_case(k))
-        {
-            None => return false,
-            Some((_, actual)) => {
-                if let Some(exp) = expected {
-                    if actual != exp {
-                        return false;
-                    }
-                }
-            }
+            .map(|(_, v)| v.as_str());
+        let matched = match (actual, op) {
+            (None, _) => false,
+            (Some(_), AttrOp::Exists) => true,
+            (Some(a), AttrOp::Equals) => a == expected,
+            (Some(a), AttrOp::StartsWith) => a.starts_with(expected.as_str()),
+            (Some(a), AttrOp::EndsWith) => a.ends_with(expected.as_str()),
+            (Some(a), AttrOp::Contains) => a.contains(expected.as_str()),
+        };
+        if !matched {
+            return false;
+        }
+    }
+    if let Some(n) = sel.nth_child {
+        if element_child_index(arena, node) != n {
+            return false;
+        }
+    }
+    for neg in &sel.not_inner {
+        if matches_simple(arena, node, neg) {
+            return false;
         }
     }
     true
 }
-
-use super::DomNode;

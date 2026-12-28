@@ -1,44 +1,82 @@
-//! Per-worker-thread `OwnedIsolate` slot with Watchdog, near-heap-limit escape hatch,
-//! and `O(1)` dynamic `DeviceProfile` switching.
+//! Per-worker-thread `OwnedIsolate` slot with RAII `IsolateEnterGuard`,
+//! safe drop ordering, pre-baked V8 Snapshot loading, and `O(1)` profile switching.
 
 use std::ffi::c_void;
 use std::sync::Arc;
 
 use crate::error::{EngineError, Result};
-use crate::profile::{DeviceProfile, SecurityLimits};
-use crate::runtime::allocator::{new_bounded_allocator, BoundedArrayBufferState};
+use crate::limits::SecurityLimits;
+use crate::profile::DeviceProfile;
+use crate::runtime::allocator::{
+    ensure_v8_initialized, new_bounded_allocator, BoundedArrayBufferState,
+};
+use crate::runtime::snapshot::get_os_snapshot;
+use crate::runtime::trampoline::EXTERNAL_REFERENCES;
 use crate::runtime::watchdog::{near_heap_limit_callback, HeapLimitContext, WatchdogState};
-use crate::runtime::webidl::{install_webidl_globals, ActiveProfile};
+use crate::runtime::webidl::{attach_webidl_context_instances, SessionState};
+
+/// RAII guard that enters a `v8::OwnedIsolate` on creation and exits it on drop,
+/// guaranteeing balanced enter/exit across all early-return `Err(...)` branches.
+struct IsolateEnterGuard<'a>(&'a mut v8::OwnedIsolate);
+
+impl<'a> IsolateEnterGuard<'a> {
+    fn new(isolate: &'a mut v8::OwnedIsolate) -> Self {
+        // SAFETY: The slot's isolate is exited whenever it is idle in the worker pool.
+        unsafe { isolate.enter() };
+        Self(isolate)
+    }
+}
+
+impl Drop for IsolateEnterGuard<'_> {
+    fn drop(&mut self) {
+        // SAFETY: Paired with `isolate.enter()` in `IsolateEnterGuard::new`.
+        unsafe { self.0.exit() };
+    }
+}
 
 /// A single V8 `OwnedIsolate` slot living on a dedicated worker thread.
+///
+/// Field drop order is strictly:
+/// 1. `persistent_context` (`v8::Global`) — dropped before `isolate` while entered.
+/// 2. `isolate` (`v8::OwnedIsolate`) — destroyed after `remove_near_heap_limit_callback`.
+/// 3. `_heap_ctx` (`Box<HeapLimitContext>`) — outlives `isolate`.
 pub struct IsolateSlot {
+    persistent_context: Option<v8::Global<v8::Context>>,
     isolate: v8::OwnedIsolate,
-    context: v8::Global<v8::Context>,
     watchdog_state: Arc<WatchdogState>,
-    /// Boxed so its address remains stable for V8's `near_heap_limit_callback`.
+    ab_state: Arc<BoundedArrayBufferState>,
+    heap_ctx_ptr: *mut HeapLimitContext,
     _heap_ctx: Box<HeapLimitContext>,
     limits: SecurityLimits,
     needs_rebuild: bool,
 }
 
+// SAFETY: `IsolateSlot` is created, used, and dropped exclusively on a single worker thread.
+// `heap_ctx_ptr` points to `_heap_ctx` owned by the same struct and is only dereferenced
+// by V8 on that worker thread while `isolate` is alive.
+unsafe impl Send for IsolateSlot {}
+
 impl IsolateSlot {
-    /// Creates a new `IsolateSlot` with bounded ArrayBuffer allocator, heap limits,
-    /// `near_heap_limit_callback`, and WebIDL globals.
+    /// Creates a new `IsolateSlot` initialized from the pre-baked OS Snapshot.
     pub fn new(profile: &DeviceProfile) -> Result<Self> {
-        crate::runtime::allocator::ensure_v8_initialized();
+        ensure_v8_initialized();
 
         let limits = profile.limits;
-        let state = BoundedArrayBufferState::new(limits.max_array_buffer_bytes);
+        let ab_state = BoundedArrayBufferState::new(limits.max_array_buffer_bytes);
+        let snapshot_bytes = get_os_snapshot(profile.os)?;
+
         let create_params = v8::Isolate::create_params()
-            .array_buffer_allocator(new_bounded_allocator(state))
-            .heap_limits(0, limits.max_heap_bytes);
+            .snapshot_blob(snapshot_bytes)
+            .external_references(&***EXTERNAL_REFERENCES)
+            .array_buffer_allocator(new_bounded_allocator(Arc::clone(&ab_state)))
+            .heap_limits(0, limits.max_heap_bytes());
 
         let mut isolate = v8::Isolate::new(create_params);
         let watchdog_state = WatchdogState::new();
         let isolate_handle = isolate.thread_safe_handle();
 
         let mut heap_ctx = Box::new(HeapLimitContext {
-            escape_hatch_bytes: limits.heap_escape_hatch_bytes,
+            escape_hatch_bytes: limits.heap_escape_hatch_bytes(),
             state: Arc::clone(&watchdog_state),
             isolate_handle,
         });
@@ -48,24 +86,20 @@ impl IsolateSlot {
             heap_ctx_ptr as *mut c_void,
         );
 
-        isolate.set_slot(ActiveProfile(profile.clone()));
-
-        let context = {
-            let handle_scope = &mut v8::HandleScope::new(&mut isolate);
-            let ctx = v8::Context::new(handle_scope, Default::default());
-            let mut ctx_scope = v8::ContextScope::new(handle_scope, ctx);
-            install_webidl_globals(&mut ctx_scope);
-            v8::Global::new(&mut ctx_scope, ctx)
-        };
+        let mut session_state = SessionState::new(Arc::new(profile.clone()));
+        session_state.watchdog_state = Some(Arc::clone(&watchdog_state));
+        isolate.set_slot(session_state);
 
         // SAFETY: `v8::Isolate::new` enters the isolate on this thread; exit it so
         // multiple slots on the same worker thread can be entered/dropped in any order.
         unsafe { isolate.exit() };
 
         Ok(Self {
+            persistent_context: None,
             isolate,
-            context,
             watchdog_state,
+            ab_state,
+            heap_ctx_ptr,
             _heap_ctx: heap_ctx,
             limits,
             needs_rebuild: false,
@@ -82,79 +116,211 @@ impl IsolateSlot {
         self.isolate.thread_safe_handle()
     }
 
+    /// Returns the `SecurityLimits` this isolate was configured with.
+    pub fn limits(&self) -> SecurityLimits {
+        self.limits
+    }
+
     /// Returns `true` if this slot hit a fatal limit and must be rebuilt.
     pub fn needs_rebuild(&self) -> bool {
         self.needs_rebuild
     }
 
-    /// Evaluates JavaScript in this slot using `profile` in `O(1)`.
-    pub fn eval(&mut self, code: &str, profile: &DeviceProfile) -> Result<String> {
-        // SAFETY: This slot is currently exited; enter it for the duration of `eval`.
-        unsafe { self.isolate.enter() };
-        self.isolate.set_slot(ActiveProfile(profile.clone()));
-        self.watchdog_state.begin_exec();
+    /// Evaluates JavaScript in a fresh, isolated `v8::Context` created from the pre-baked
+    /// Snapshot, ensuring zero cross-request state or prototype pollution.
+    pub fn eval_stateless(&mut self, code: &str, profile: &Arc<DeviceProfile>) -> Result<String> {
+        self.ab_state
+            .set_limit_bytes(profile.limits.max_array_buffer_bytes);
+        self.limits = profile.limits;
+
+        let guard = IsolateEnterGuard::new(&mut self.isolate);
+        guard.0.set_slot(SessionState::new(Arc::clone(profile)));
+        self.watchdog_state
+            .begin_exec(profile.limits.max_exec_duration());
 
         let res = {
-            let handle_scope = &mut v8::HandleScope::new(&mut self.isolate);
-            let ctx = v8::Local::new(handle_scope, &self.context);
-            let scope = &mut v8::ContextScope::new(handle_scope, ctx);
+            let handle_scope = &mut v8::HandleScope::new(&mut *guard.0);
+            let ctx = v8::Context::new(handle_scope, Default::default());
+            let scope: &mut v8::HandleScope = &mut v8::ContextScope::new(handle_scope, ctx);
+            attach_webidl_context_instances(scope);
             let tc = &mut v8::TryCatch::new(scope);
 
-            let Some(source) = v8::String::new(tc, code) else {
-                self.watchdog_state.end_exec();
-                return Err(EngineError::JsException("Failed to allocate script string".into()));
-            };
+            eval_in_try_catch(
+                tc,
+                code,
+                &self.watchdog_state,
+                &self.limits,
+                &mut self.needs_rebuild,
+            )
+        };
 
-            let Some(script) = v8::Script::compile(tc, source, None) else {
-                let msg = tc
-                    .exception()
-                    .and_then(|e| e.to_string(tc))
-                    .map(|s| s.to_rust_string_lossy(tc))
-                    .unwrap_or_else(|| "SyntaxError".to_string());
-                self.watchdog_state.end_exec();
-                return Err(EngineError::JsException(msg));
-            };
+        self.watchdog_state.end_exec();
+        drop(guard);
+        res
+    }
 
-            match script.run(tc) {
-                Some(val) => {
-                    tc.perform_microtask_checkpoint();
-                    let out = val
-                        .to_string(tc)
-                        .map(|s| s.to_rust_string_lossy(tc))
-                        .unwrap_or_default();
-                    Ok(out)
-                }
-                None => {
-                    if self.watchdog_state.was_heap_limit_hit() {
-                        self.needs_rebuild = true;
-                        Err(EngineError::OutOfMemory)
-                    } else if self.watchdog_state.was_terminated() || tc.has_terminated() {
-                        self.needs_rebuild = true;
-                        Err(EngineError::Timeout(
-                            self.limits.max_exec_duration.as_millis() as u64,
-                        ))
-                    } else {
-                        let msg = tc
-                            .exception()
-                            .and_then(|e| e.to_string(tc))
-                            .map(|s| s.to_rust_string_lossy(tc))
-                            .unwrap_or_else(|| "Uncaught exception".to_string());
-                        Err(EngineError::JsException(msg))
+    /// Loads HTML using `StreamingHtmlParser`, pausing on each `<script>` to execute it
+    /// in V8 (`document.readyState === "loading"`, `document.currentScript` set, `document.write`
+    /// supported), and finally evaluates `after_js` (if provided) once `readyState === "complete"`.
+    pub fn load_html_stateless(
+        &mut self,
+        html: &str,
+        after_js: Option<&str>,
+        profile: &Arc<DeviceProfile>,
+    ) -> Result<String> {
+        self.ab_state
+            .set_limit_bytes(profile.limits.max_array_buffer_bytes);
+        self.limits = profile.limits;
+
+        let guard = IsolateEnterGuard::new(&mut self.isolate);
+        guard.0.set_slot(SessionState::new(Arc::clone(profile)));
+        self.watchdog_state
+            .begin_exec(profile.limits.max_exec_duration());
+
+        let res = {
+            let handle_scope = &mut v8::HandleScope::new(&mut *guard.0);
+            let ctx = v8::Context::new(handle_scope, Default::default());
+            let scope: &mut v8::HandleScope = &mut v8::ContextScope::new(handle_scope, ctx);
+            attach_webidl_context_instances(scope);
+
+            let parser = crate::dom::parser::StreamingHtmlParser::new(html);
+            let mut last_out = String::new();
+            let mut exec_err: Option<EngineError> = None;
+
+            while let crate::dom::parser::ParseStep::Script(script_node) = parser.step() {
+                let mut arena = parser.take_arena();
+                arena.current_script = Some(script_node);
+                let script_text = arena.text_content(script_node);
+                let prev = crate::runtime::v8_dom::swap_dom_arena(scope, arena);
+
+                {
+                    let tc = &mut v8::TryCatch::new(scope);
+                    match eval_in_try_catch(
+                        tc,
+                        &script_text,
+                        &self.watchdog_state,
+                        &self.limits,
+                        &mut self.needs_rebuild,
+                    ) {
+                        Ok(out) => last_out = out,
+                        Err(e) => {
+                            exec_err = Some(e);
+                        }
                     }
+                }
+
+                for chunk in crate::runtime::v8_dom::take_pending_writes(scope) {
+                    parser.document_write(&chunk);
+                }
+
+                let mut arena = crate::runtime::v8_dom::swap_dom_arena(scope, prev);
+                arena.current_script = None;
+                parser.put_arena(arena);
+
+                if exec_err.is_some() {
+                    break;
+                }
+            }
+
+            if let Some(err) = exec_err {
+                Err(err)
+            } else {
+                let final_arena = parser.into_arena();
+                let _ = crate::runtime::v8_dom::swap_dom_arena(scope, final_arena);
+                if let Some(js) = after_js {
+                    let tc = &mut v8::TryCatch::new(scope);
+                    eval_in_try_catch(
+                        tc,
+                        js,
+                        &self.watchdog_state,
+                        &self.limits,
+                        &mut self.needs_rebuild,
+                    )
+                } else {
+                    Ok(last_out)
                 }
             }
         };
 
         self.watchdog_state.end_exec();
-        // SAFETY: Paired with `self.isolate.enter()` at the start of `eval`.
-        unsafe { self.isolate.exit() };
+        drop(guard);
         res
+    }
+}
+
+fn eval_in_try_catch(
+    tc: &mut v8::TryCatch<v8::HandleScope>,
+    code: &str,
+    watchdog_state: &WatchdogState,
+    limits: &SecurityLimits,
+    needs_rebuild: &mut bool,
+) -> Result<String> {
+    let Some(source) = v8::String::new(tc, code) else {
+        return Err(EngineError::JsException(
+            "Failed to allocate script string".into(),
+        ));
+    };
+
+    let Some(script) = v8::Script::compile(tc, source, None) else {
+        let msg = tc
+            .exception()
+            .and_then(|e| e.to_string(tc))
+            .map(|s| s.to_rust_string_lossy(tc))
+            .unwrap_or_else(|| "SyntaxError".to_string());
+        return Err(EngineError::JsException(msg));
+    };
+
+    match script.run(tc) {
+        Some(val) => {
+            tc.perform_microtask_checkpoint();
+            let final_val = if let Ok(promise) = v8::Local::<v8::Promise>::try_from(val) {
+                match promise.state() {
+                    v8::PromiseState::Fulfilled => promise.result(tc),
+                    v8::PromiseState::Rejected => {
+                        let msg = promise
+                            .result(tc)
+                            .to_string(tc)
+                            .map(|s| s.to_rust_string_lossy(tc))
+                            .unwrap_or_else(|| "Unhandled Promise rejection".to_string());
+                        return Err(EngineError::JsException(msg));
+                    }
+                    v8::PromiseState::Pending => val,
+                }
+            } else {
+                val
+            };
+            let out = final_val
+                .to_string(tc)
+                .map(|s| s.to_rust_string_lossy(tc))
+                .unwrap_or_default();
+            Ok(out)
+        }
+        None => {
+            if watchdog_state.was_heap_limit_hit() {
+                *needs_rebuild = true;
+                Err(EngineError::OutOfMemory)
+            } else if watchdog_state.was_terminated() || tc.has_terminated() {
+                *needs_rebuild = true;
+                Err(EngineError::Timeout(limits.max_script_cpu_ms))
+            } else {
+                let msg = tc
+                    .exception()
+                    .and_then(|e| e.to_string(tc))
+                    .map(|s| s.to_rust_string_lossy(tc))
+                    .unwrap_or_else(|| "Uncaught exception".to_string());
+                Err(EngineError::JsException(msg))
+            }
+        }
     }
 }
 
 impl Drop for IsolateSlot {
     fn drop(&mut self) {
         // SAFETY: `v8::OwnedIsolate::drop` expects the isolate to be entered so it can exit it.
+        // Drop `persistent_context` and remove the near-heap-limit callback before `OwnedIsolate` drops.
         unsafe { self.isolate.enter() };
+        self.persistent_context.take();
+        self.isolate
+            .remove_near_heap_limit_callback(near_heap_limit_callback, self.heap_ctx_ptr as usize);
     }
 }

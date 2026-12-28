@@ -2,71 +2,14 @@ pub mod parser;
 pub mod selector;
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-use slotmap::{SecondaryMap, SlotMap, new_key_type};
+use slotmap::{new_key_type, SecondaryMap, SlotMap};
+
+pub use crate::clock::{ClockMode, SessionClock};
 
 new_key_type! {
     /// Arena node handle for O(1) generational DOM access.
     pub struct NodeKey;
-}
-
-/// Clock mode controlling `Date.now()`, `performance.now()`, and virtual timers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ClockMode {
-    /// Deterministic virtual clock starting at a fixed epoch (e.g. for offline cassette replay).
-    DeterministicVirtual { start_epoch_ms: u64 },
-    /// Real wall clock with monotonic performance counter.
-    WallClock,
-}
-
-impl Default for ClockMode {
-    fn default() -> Self {
-        Self::DeterministicVirtual {
-            start_epoch_ms: 1_700_000_000_000,
-        }
-    }
-}
-
-/// Virtual/wall clock state for a session.
-#[derive(Debug)]
-pub struct SessionClock {
-    mode: ClockMode,
-    virtual_ms: AtomicU64,
-}
-
-impl SessionClock {
-    pub fn new(mode: ClockMode) -> Self {
-        let start = match mode {
-            ClockMode::DeterministicVirtual { start_epoch_ms } => start_epoch_ms,
-            ClockMode::WallClock => 0,
-        };
-        Self {
-            mode,
-            virtual_ms: AtomicU64::new(start),
-        }
-    }
-
-    /// Advance virtual clock by `delta_ms` (no-op in `WallClock` mode).
-    pub fn advance(&self, delta_ms: u64) {
-        if matches!(self.mode, ClockMode::DeterministicVirtual { .. }) {
-            self.virtual_ms.fetch_add(delta_ms, Ordering::Relaxed);
-        }
-    }
-
-    /// Current epoch milliseconds (`Date.now()`).
-    pub fn now_ms(&self) -> u64 {
-        match self.mode {
-            ClockMode::DeterministicVirtual { .. } => self.virtual_ms.load(Ordering::Relaxed),
-            ClockMode::WallClock => {
-                use std::time::{SystemTime, UNIX_EPOCH};
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or(0)
-            }
-        }
-    }
 }
 
 /// Completion policy for page/script execution.
@@ -250,24 +193,28 @@ impl DomArena {
         }
     }
 
-    /// Collect concatenated text content of a node's descendants.
+    /// Collect concatenated text content of a node's descendants iteratively (no stack recursion).
     pub fn text_content(&self, node: NodeKey) -> String {
         let mut out = String::new();
-        self.collect_text(node, &mut out);
-        out
-    }
-
-    fn collect_text(&self, node: NodeKey, out: &mut String) {
-        if let Some(n) = self.nodes.get(node) {
-            if let NodeData::Text(t) = &n.data {
-                out.push_str(t);
-            }
-            let mut cur = n.first_child;
-            while let Some(c) = cur {
-                self.collect_text(c, out);
-                cur = self.nodes.get(c).and_then(|cn| cn.next_sibling);
+        let mut stack = vec![node];
+        while let Some(cur_key) = stack.pop() {
+            if let Some(n) = self.nodes.get(cur_key) {
+                if let NodeData::Text(t) = &n.data {
+                    out.push_str(t);
+                }
+                // Push children in reverse order so first_child is popped first.
+                let mut children = Vec::new();
+                let mut c = n.first_child;
+                while let Some(ck) = c {
+                    children.push(ck);
+                    c = self.nodes.get(ck).and_then(|cn| cn.next_sibling);
+                }
+                for ck in children.into_iter().rev() {
+                    stack.push(ck);
+                }
             }
         }
+        out
     }
 
     pub fn get_attribute(&self, node: NodeKey, name: &str) -> Option<&str> {
