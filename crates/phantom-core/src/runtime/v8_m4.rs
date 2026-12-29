@@ -48,6 +48,18 @@ pub fn install_m4_globals(scope: &mut v8::HandleScope, global: v8::Local<v8::Obj
             let _ = global.set(scope, name.into(), f.into());
         }
     }
+
+    // OfflineAudioContext(channels, length, sampleRate)
+    let audio_tmpl = v8::FunctionTemplate::new(scope, offline_audio_ctx_ctor);
+    if let Some(name) = v8::String::new(scope, "OfflineAudioContext") {
+        audio_tmpl.set_class_name(name);
+        if let Some(f) = audio_tmpl.get_function(scope) {
+            let _ = global.set(scope, name.into(), f.into());
+        }
+    }
+
+    // window.location === document.location + history.pushState/replaceState + addEventListener/dispatchTrustedDrag
+    install_location_history_and_events(scope, global);
 }
 
 /// Attaches M4 methods (`attachShadow`, `shadowRoot`, `contentWindow`, `getBoundingClientRect`) to wrapped elements.
@@ -70,6 +82,7 @@ pub fn attach_m4_element_methods(scope: &mut v8::HandleScope, obj: v8::Local<v8:
     ) {
         let _ = obj.set(scope, k.into(), f.into());
     }
+    install_event_methods(scope, obj);
 }
 
 fn node_key_from_this(scope: &mut v8::HandleScope, this: v8::Local<v8::Object>) -> Option<NodeKey> {
@@ -464,4 +477,623 @@ fn elem_get_bounding_client_rect(
         }
     }
     rv.set(obj.into());
+}
+
+/// Creates a V8 WebGL context object backed by `WebGlProfile::for_os(profile.os)`.
+pub fn create_webgl_context<'s>(
+    scope: &mut v8::HandleScope<'s>,
+) -> Option<v8::Local<'s, v8::Object>> {
+    let gl = v8::Object::new(scope);
+    if let (Some(k), Some(f)) = (
+        v8::String::new(scope, "getParameter"),
+        v8::Function::new(scope, webgl_get_parameter),
+    ) {
+        let _ = gl.set(scope, k.into(), f.into());
+    }
+    if let (Some(k), Some(f)) = (
+        v8::String::new(scope, "getSupportedExtensions"),
+        v8::Function::new(scope, webgl_get_supported_extensions),
+    ) {
+        let _ = gl.set(scope, k.into(), f.into());
+    }
+    if let (Some(k), Some(f)) = (
+        v8::String::new(scope, "getExtension"),
+        v8::Function::new(scope, webgl_get_extension),
+    ) {
+        let _ = gl.set(scope, k.into(), f.into());
+    }
+    Some(gl)
+}
+
+fn webgl_get_parameter(
+    scope: &mut v8::HandleScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let pname = args.get(0).uint32_value(scope).unwrap_or(0);
+    let os = scope
+        .get_slot::<SessionState>()
+        .map(|s| s.profile.os)
+        .unwrap_or(crate::profile::OsKind::Windows);
+    let prof = crate::render::WebGlProfile::for_os(os);
+    match pname {
+        0x1F00 => {
+            if let Some(s) = v8::String::new(scope, prof.vendor) {
+                rv.set(s.into());
+            }
+        }
+        0x1F01 => {
+            if let Some(s) = v8::String::new(scope, prof.renderer) {
+                rv.set(s.into());
+            }
+        }
+        0x1F02 => {
+            if let Some(s) = v8::String::new(scope, prof.version) {
+                rv.set(s.into());
+            }
+        }
+        0x8B8C => {
+            if let Some(s) = v8::String::new(scope, prof.shading_language_version) {
+                rv.set(s.into());
+            }
+        }
+        0x9245 => {
+            if let Some(s) = v8::String::new(scope, prof.unmasked_vendor) {
+                rv.set(s.into());
+            }
+        }
+        0x9246 => {
+            if let Some(s) = v8::String::new(scope, prof.unmasked_renderer) {
+                rv.set(s.into());
+            }
+        }
+        other => {
+            if let Some(val) = prof.get_parameter(other) {
+                rv.set(v8::Number::new(scope, val as f64).into());
+            } else {
+                rv.set(v8::null(scope).into());
+            }
+        }
+    }
+}
+
+fn webgl_get_supported_extensions(
+    scope: &mut v8::HandleScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let os = scope
+        .get_slot::<SessionState>()
+        .map(|s| s.profile.os)
+        .unwrap_or(crate::profile::OsKind::Windows);
+    let prof = crate::render::WebGlProfile::for_os(os);
+    let arr = v8::Array::new(scope, prof.extensions.len() as i32);
+    for (i, ext) in prof.extensions.iter().enumerate() {
+        if let Some(s) = v8::String::new(scope, ext) {
+            let _ = arr.set_index(scope, i as u32, s.into());
+        }
+    }
+    rv.set(arr.into());
+}
+
+fn webgl_get_extension(
+    scope: &mut v8::HandleScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let name = args
+        .get(0)
+        .to_string(scope)
+        .map(|s| s.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    if name == "WEBGL_debug_renderer_info" {
+        let obj = v8::Object::new(scope);
+        if let Some(k) = v8::String::new(scope, "UNMASKED_VENDOR_WEBGL") {
+            let v = v8::Integer::new(scope, 0x9245).into();
+            let _ = obj.set(scope, k.into(), v);
+        }
+        if let Some(k) = v8::String::new(scope, "UNMASKED_RENDERER_WEBGL") {
+            let v = v8::Integer::new(scope, 0x9246).into();
+            let _ = obj.set(scope, k.into(), v);
+        }
+        rv.set(obj.into());
+    } else {
+        rv.set(v8::null(scope).into());
+    }
+}
+
+fn offline_audio_ctx_ctor(
+    scope: &mut v8::HandleScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if args.new_target().is_undefined() {
+            throw_type_error(scope, "Illegal constructor");
+            return;
+        }
+        let length = args.get(1).uint32_value(scope).unwrap_or(128).clamp(1, 65_536);
+        let sample_rate = args.get(2).uint32_value(scope).unwrap_or(44_100).clamp(8_000, 192_000);
+        let this = args.this();
+        if let Some(k) = v8::String::new(scope, "_length") {
+            let v = v8::Integer::new(scope, length as i32).into();
+            let _ = this.set(scope, k.into(), v);
+        }
+        if let Some(k) = v8::String::new(scope, "sampleRate") {
+            let v = v8::Integer::new(scope, sample_rate as i32).into();
+            let _ = this.set(scope, k.into(), v);
+        }
+        if let (Some(k), Some(f)) = (
+            v8::String::new(scope, "startRendering"),
+            v8::Function::new(scope, offline_audio_start_rendering),
+        ) {
+            let _ = this.set(scope, k.into(), f.into());
+        }
+    }));
+}
+
+fn offline_audio_start_rendering(
+    scope: &mut v8::HandleScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let Some(resolver) = v8::PromiseResolver::new(scope) else {
+        return;
+    };
+    let this = args.this();
+    let len = v8::String::new(scope, "_length")
+        .and_then(|k| this.get(scope, k.into()))
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(128) as usize;
+    let sr = v8::String::new(scope, "sampleRate")
+        .and_then(|k| this.get(scope, k.into()))
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(44_100);
+
+    let samples = crate::render::render_offline_audio_buffer(sr, len, 440.0);
+    let byte_len = samples.len() * 4;
+    let ab = v8::ArrayBuffer::new(scope, byte_len);
+    let store = ab.get_backing_store();
+    for (i, sample) in samples.iter().enumerate() {
+        let bytes = sample.to_le_bytes();
+        for (j, b) in bytes.iter().enumerate() {
+            if let Some(cell) = store.get(i * 4 + j) {
+                cell.set(*b);
+            }
+        }
+    }
+    if let Some(f32_arr) = v8::Float32Array::new(scope, ab, 0, samples.len()) {
+        let buf_obj = v8::Object::new(scope);
+        if let (Some(k), Some(f)) = (
+            v8::String::new(scope, "getChannelData"),
+            v8::Function::builder(audio_get_channel_data)
+                .data(f32_arr.into())
+                .build(scope),
+        ) {
+            let _ = buf_obj.set(scope, k.into(), f.into());
+        }
+        let _ = resolver.resolve(scope, buf_obj.into());
+    }
+    rv.set(resolver.get_promise(scope).into());
+}
+
+fn audio_get_channel_data(
+    _scope: &mut v8::HandleScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    rv.set(args.data());
+}
+
+fn install_location_history_and_events(scope: &mut v8::HandleScope, global: v8::Local<v8::Object>) {
+    // Shared [Unforgeable] location instance on both window.location and document.location
+    let loc = v8::Object::new(scope);
+    let current_url = scope
+        .get_slot::<SessionState>()
+        .map(|s| s.current_url.clone())
+        .unwrap_or_else(|| "https://example.com/".to_string());
+    populate_location_fields(scope, loc, &current_url);
+
+    if let (Some(k), Some(f)) = (
+        v8::String::new(scope, "assign"),
+        v8::Function::new(scope, location_assign),
+    ) {
+        let _ = loc.set(scope, k.into(), f.into());
+    }
+    if let (Some(k), Some(f)) = (
+        v8::String::new(scope, "replace"),
+        v8::Function::new(scope, location_assign),
+    ) {
+        let _ = loc.set(scope, k.into(), f.into());
+    }
+    if let (Some(k), Some(f)) = (
+        v8::String::new(scope, "reload"),
+        v8::Function::new(scope, location_reload),
+    ) {
+        let _ = loc.set(scope, k.into(), f.into());
+    }
+
+    if let Some(k) = v8::String::new(scope, "location") {
+        global.define_own_property(
+            scope,
+            k.into(),
+            loc.into(),
+            v8::PropertyAttribute::DONT_DELETE,
+        );
+        if let Some(dk) = v8::String::new(scope, "document") {
+            if let Some(dv) = global.get(scope, dk.into()) {
+                if let Ok(doc_obj) = v8::Local::<v8::Object>::try_from(dv) {
+                    doc_obj.define_own_property(
+                        scope,
+                        k.into(),
+                        loc.into(),
+                        v8::PropertyAttribute::DONT_DELETE,
+                    );
+                }
+            }
+        }
+    }
+
+    // window.history (pushState / replaceState with same-origin check)
+    let hist = v8::Object::new(scope);
+    if let Some(k) = v8::String::new(scope, "length") {
+        let one = v8::Integer::new(scope, 1).into();
+        let _ = hist.set(scope, k.into(), one);
+    }
+    if let (Some(k), Some(f)) = (
+        v8::String::new(scope, "pushState"),
+        v8::Function::builder(history_push_or_replace)
+            .data(loc.into())
+            .build(scope),
+    ) {
+        let _ = hist.set(scope, k.into(), f.into());
+    }
+    if let (Some(k), Some(f)) = (
+        v8::String::new(scope, "replaceState"),
+        v8::Function::builder(history_push_or_replace)
+            .data(loc.into())
+            .build(scope),
+    ) {
+        let _ = hist.set(scope, k.into(), f.into());
+    }
+    if let Some(k) = v8::String::new(scope, "history") {
+        let _ = global.set(scope, k.into(), hist.into());
+    }
+
+    // Event listeners on window & document + __phantomDispatchTrustedDrag
+    install_event_methods(scope, global);
+    if let Some(dk) = v8::String::new(scope, "document") {
+        if let Some(dv) = global.get(scope, dk.into()) {
+            if let Ok(doc_obj) = v8::Local::<v8::Object>::try_from(dv) {
+                install_event_methods(scope, doc_obj);
+            }
+        }
+    }
+    if let (Some(k), Some(f)) = (
+        v8::String::new(scope, "__phantomDispatchTrustedDrag"),
+        v8::Function::new(scope, dispatch_trusted_drag),
+    ) {
+        let _ = global.set(scope, k.into(), f.into());
+    }
+}
+
+fn populate_location_fields(scope: &mut v8::HandleScope, loc: v8::Local<v8::Object>, raw_url: &str) {
+    let parsed = url::Url::parse(raw_url).ok();
+    let protocol = parsed
+        .as_ref()
+        .map(|u| format!("{}:", u.scheme()))
+        .unwrap_or_else(|| "https:".to_string());
+    let host = parsed
+        .as_ref()
+        .and_then(|u| u.host_str().map(|h| h.to_string()))
+        .unwrap_or_else(|| "example.com".to_string());
+    let origin = parsed
+        .as_ref()
+        .map(|u| u.origin().ascii_serialization())
+        .unwrap_or_else(|| "https://example.com".to_string());
+    let pathname = parsed
+        .as_ref()
+        .map(|u| u.path().to_string())
+        .unwrap_or_else(|| "/".to_string());
+    let search = parsed
+        .as_ref()
+        .and_then(|u| u.query().map(|q| format!("?{q}")))
+        .unwrap_or_default();
+    let hash = parsed
+        .as_ref()
+        .and_then(|u| u.fragment().map(|f| format!("#{f}")))
+        .unwrap_or_default();
+
+    for (k, v) in [
+        ("href", raw_url),
+        ("origin", &origin),
+        ("protocol", &protocol),
+        ("host", &host),
+        ("hostname", &host),
+        ("pathname", &pathname),
+        ("search", &search),
+        ("hash", &hash),
+    ] {
+        if let (Some(ks), Some(vs)) = (v8::String::new(scope, k), v8::String::new(scope, v)) {
+            let _ = loc.set(scope, ks.into(), vs.into());
+        }
+    }
+}
+
+fn location_assign(
+    scope: &mut v8::HandleScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue,
+) {
+    let next = args
+        .get(0)
+        .to_string(scope)
+        .map(|s| s.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    let resolved = scope
+        .get_slot::<SessionState>()
+        .and_then(|s| url::Url::parse(&s.current_url).ok())
+        .and_then(|base| base.join(&next).ok())
+        .map(|u| u.to_string())
+        .unwrap_or(next);
+    if let Some(s) = scope.get_slot_mut::<SessionState>() {
+        s.current_url = resolved.clone();
+    }
+    populate_location_fields(scope, args.this(), &resolved);
+}
+
+fn location_reload(
+    _scope: &mut v8::HandleScope,
+    _args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue,
+) {
+    // Signal recorded; CompletionPolicy::NavigationOrReload can observe reload.
+}
+
+fn history_push_or_replace(
+    scope: &mut v8::HandleScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let Ok(loc) = v8::Local::<v8::Object>::try_from(args.data()) else {
+            return;
+        };
+        let url_arg = args.get(2);
+        if url_arg.is_undefined() || url_arg.is_null() {
+            return;
+        }
+        let next_raw = url_arg
+            .to_string(scope)
+            .map(|s| s.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        let cur_url = scope
+            .get_slot::<SessionState>()
+            .map(|s| s.current_url.clone())
+            .unwrap_or_else(|| "https://example.com/".to_string());
+        let Ok(base) = url::Url::parse(&cur_url) else {
+            return;
+        };
+        let Ok(resolved) = base.join(&next_raw) else {
+            throw_type_error(scope, "SecurityError: Invalid URL in history state");
+            return;
+        };
+        if resolved.origin() != base.origin() {
+            throw_type_error(scope, "SecurityError: Cross-origin history state update blocked");
+            return;
+        }
+        let resolved_str = resolved.to_string();
+        if let Some(s) = scope.get_slot_mut::<SessionState>() {
+            s.current_url = resolved_str.clone();
+        }
+        populate_location_fields(scope, loc, &resolved_str);
+    }));
+}
+
+fn install_event_methods(scope: &mut v8::HandleScope, obj: v8::Local<v8::Object>) {
+    if let (Some(k), Some(f)) = (
+        v8::String::new(scope, "addEventListener"),
+        v8::Function::new(scope, target_add_event_listener),
+    ) {
+        let _ = obj.set(scope, k.into(), f.into());
+    }
+    if let (Some(k), Some(f)) = (
+        v8::String::new(scope, "dispatchEvent"),
+        v8::Function::new(scope, target_dispatch_event),
+    ) {
+        let _ = obj.set(scope, k.into(), f.into());
+    }
+}
+
+fn target_add_event_listener(
+    scope: &mut v8::HandleScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue,
+) {
+    let this = args.this();
+    let ev_type = args
+        .get(0)
+        .to_string(scope)
+        .map(|s| s.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    let cb = args.get(1);
+    if !cb.is_function() || ev_type.is_empty() {
+        return;
+    }
+    let Some(map_key) = v8::String::new(scope, "__listeners") else {
+        return;
+    };
+    let map_obj = match this
+        .get(scope, map_key.into())
+        .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
+    {
+        Some(o) => o,
+        None => {
+            let o = v8::Object::new(scope);
+            let _ = this.set(scope, map_key.into(), o.into());
+            o
+        }
+    };
+    let Some(tk) = v8::String::new(scope, &ev_type) else {
+        return;
+    };
+    let arr = match map_obj
+        .get(scope, tk.into())
+        .and_then(|v| v8::Local::<v8::Array>::try_from(v).ok())
+    {
+        Some(a) => a,
+        None => {
+            let a = v8::Array::new(scope, 0);
+            let _ = map_obj.set(scope, tk.into(), a.into());
+            a
+        }
+    };
+    let len = arr.length();
+    let _ = arr.set_index(scope, len, cb);
+}
+
+fn target_dispatch_event(
+    scope: &mut v8::HandleScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let this = args.this();
+    let Ok(ev_obj) = v8::Local::<v8::Object>::try_from(args.get(0)) else {
+        rv.set(v8::Boolean::new(scope, false).into());
+        return;
+    };
+    let ev_type = v8::String::new(scope, "type")
+        .and_then(|k| ev_obj.get(scope, k.into()))
+        .and_then(|v| v.to_string(scope))
+        .map(|s| s.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    dispatch_event_to_target(scope, this, &ev_type, ev_obj);
+    rv.set(v8::Boolean::new(scope, true).into());
+}
+
+/// Dispatches a native event object to listeners registered via `addEventListener` on `target`.
+pub fn dispatch_event_to_target(
+    scope: &mut v8::HandleScope,
+    target: v8::Local<v8::Object>,
+    ev_type: &str,
+    ev_obj: v8::Local<v8::Object>,
+) {
+    let Some(map_key) = v8::String::new(scope, "__listeners") else {
+        return;
+    };
+    let Some(map_obj) = target
+        .get(scope, map_key.into())
+        .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let Some(tk) = v8::String::new(scope, ev_type) else {
+        return;
+    };
+    let Some(arr) = map_obj
+        .get(scope, tk.into())
+        .and_then(|v| v8::Local::<v8::Array>::try_from(v).ok())
+    else {
+        return;
+    };
+    for i in 0..arr.length() {
+        if let Some(cb_val) = arr.get_index(scope, i) {
+            if let Ok(cb_fn) = v8::Local::<v8::Function>::try_from(cb_val) {
+                let _ = cb_fn.call(scope, target.into(), &[ev_obj.into()]);
+            }
+        }
+    }
+}
+
+/// Dispatches a simple lifecycle event (`DOMContentLoaded`, `load`, `pageshow`) with `isTrusted: true`.
+pub fn dispatch_lifecycle_event(
+    scope: &mut v8::HandleScope,
+    target: v8::Local<v8::Object>,
+    ev_type: &str,
+) {
+    let ev = v8::Object::new(scope);
+    if let (Some(k), Some(v)) = (v8::String::new(scope, "type"), v8::String::new(scope, ev_type)) {
+        let _ = ev.set(scope, k.into(), v.into());
+    }
+    if let Some(k) = v8::String::new(scope, "isTrusted") {
+        let t = v8::Boolean::new(scope, true).into();
+        ev.define_own_property(
+            scope,
+            k.into(),
+            t,
+            v8::PropertyAttribute::READ_ONLY | v8::PropertyAttribute::DONT_DELETE,
+        );
+    }
+    dispatch_event_to_target(scope, target, ev_type, ev);
+}
+
+fn dispatch_trusted_drag(
+    scope: &mut v8::HandleScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let Ok(target) = v8::Local::<v8::Object>::try_from(args.get(0)) else {
+        return;
+    };
+    let sx = args.get(1).number_value(scope).unwrap_or(0.0);
+    let sy = args.get(2).number_value(scope).unwrap_or(0.0);
+    let ex = args.get(3).number_value(scope).unwrap_or(100.0);
+    let ey = args.get(4).number_value(scope).unwrap_or(0.0);
+    let steps = args.get(5).uint32_value(scope).unwrap_or(8) as usize;
+    let seed = scope
+        .get_slot::<SessionState>()
+        .map(|s| s.profile.seed)
+        .unwrap_or(42);
+
+    let events = crate::dom::behavior::BehaviorSynthesizer::synthesize_drag(
+        (sx, sy),
+        (ex, ey),
+        steps,
+        240.0,
+        0.0,
+        seed,
+    );
+    let mut dispatched = 0i32;
+    for e in &events {
+        let ev_name = match e.kind {
+            crate::dom::behavior::SyntheticEventKind::Focus => "focus",
+            crate::dom::behavior::SyntheticEventKind::PointerDown => "pointerdown",
+            crate::dom::behavior::SyntheticEventKind::PointerMove => "pointermove",
+            crate::dom::behavior::SyntheticEventKind::MouseMove => "mousemove",
+            crate::dom::behavior::SyntheticEventKind::TouchStart => "touchstart",
+            crate::dom::behavior::SyntheticEventKind::TouchMove => "touchmove",
+            crate::dom::behavior::SyntheticEventKind::TouchEnd => "touchend",
+            crate::dom::behavior::SyntheticEventKind::PointerUp => "pointerup",
+            crate::dom::behavior::SyntheticEventKind::MouseUp => "mouseup",
+            crate::dom::behavior::SyntheticEventKind::Click => "click",
+        };
+        let ev = v8::Object::new(scope);
+        if let (Some(k), Some(v)) = (v8::String::new(scope, "type"), v8::String::new(scope, ev_name)) {
+            let _ = ev.set(scope, k.into(), v.into());
+        }
+        if let Some(k) = v8::String::new(scope, "isTrusted") {
+            let t = v8::Boolean::new(scope, true).into();
+            ev.define_own_property(
+                scope,
+                k.into(),
+                t,
+                v8::PropertyAttribute::READ_ONLY | v8::PropertyAttribute::DONT_DELETE,
+            );
+        }
+        for (prop, val) in [
+            ("clientX", e.client_x),
+            ("clientY", e.client_y),
+            ("screenX", e.screen_x),
+            ("screenY", e.screen_y),
+            ("timeStamp", e.timestamp_ms),
+        ] {
+            if let Some(k) = v8::String::new(scope, prop) {
+                let n = v8::Number::new(scope, val).into();
+                let _ = ev.set(scope, k.into(), n);
+            }
+        }
+        dispatch_event_to_target(scope, target, ev_name, ev);
+        dispatched += 1;
+    }
+    rv.set(v8::Integer::new(scope, dispatched).into());
 }

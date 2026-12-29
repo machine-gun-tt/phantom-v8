@@ -226,11 +226,26 @@ impl IsolateSlot {
             let parser = crate::dom::parser::StreamingHtmlParser::new(html);
             let mut last_out = String::new();
             let mut exec_err: Option<EngineError> = None;
+            let mut defer_scripts: Vec<(Option<String>, String)> = Vec::new();
 
             while let crate::dom::parser::ParseStep::Script(script_node) = parser.step() {
                 let mut arena = parser.take_arena();
+                let src_attr = arena.get_attribute(script_node, "src").map(|s| s.to_string());
+                let is_defer = arena.get_attribute(script_node, "defer").is_some();
+                let inline_text = arena.text_content(script_node);
+                if is_defer {
+                    defer_scripts.push((src_attr, inline_text));
+                    parser.put_arena(arena);
+                    continue;
+                }
+
+                let script_text = if let Some(src) = src_attr {
+                    fetch_external_script(scope, &src).unwrap_or(inline_text)
+                } else {
+                    inline_text
+                };
+
                 arena.current_script = Some(script_node);
-                let script_text = arena.text_content(script_node);
                 let prev = crate::runtime::v8_dom::swap_dom_arena(scope, arena);
 
                 {
@@ -265,19 +280,63 @@ impl IsolateSlot {
             if let Some(err) = exec_err {
                 Err(err)
             } else {
-                let final_arena = parser.into_arena();
+                let mut final_arena = parser.into_arena();
+                final_arena.ready_state = "interactive".to_string();
                 let _ = crate::runtime::v8_dom::swap_dom_arena(scope, final_arena);
-                if let Some(js) = after_js {
+
+                // Execute deferred scripts in document order
+                for (src_opt, inline) in defer_scripts {
+                    let code = if let Some(src) = src_opt {
+                        fetch_external_script(scope, &src).unwrap_or(inline)
+                    } else {
+                        inline
+                    };
                     let tc = &mut v8::TryCatch::new(scope);
-                    eval_in_try_catch(
+                    if let Err(e) = eval_in_try_catch(
                         tc,
-                        js,
+                        &code,
                         &self.watchdog_state,
                         &self.limits,
                         &mut self.needs_rebuild,
-                    )
+                    ) {
+                        exec_err = Some(e);
+                        break;
+                    }
+                }
+
+                if let Some(err) = exec_err {
+                    Err(err)
                 } else {
-                    Ok(last_out)
+                    let global = ctx.global(scope);
+                    if let Some(dk) = v8::String::new(scope, "document") {
+                        if let Some(dv) = global.get(scope, dk.into()) {
+                            if let Ok(doc_obj) = v8::Local::<v8::Object>::try_from(dv) {
+                                crate::runtime::v8_m4::dispatch_lifecycle_event(
+                                    scope,
+                                    doc_obj,
+                                    "DOMContentLoaded",
+                                );
+                            }
+                        }
+                    }
+                    if let Some(st) = scope.get_slot_mut::<SessionState>() {
+                        st.dom.ready_state = "complete".to_string();
+                    }
+                    crate::runtime::v8_m4::dispatch_lifecycle_event(scope, global, "load");
+                    crate::runtime::v8_m4::dispatch_lifecycle_event(scope, global, "pageshow");
+
+                    if let Some(js) = after_js {
+                        let tc = &mut v8::TryCatch::new(scope);
+                        eval_in_try_catch(
+                            tc,
+                            js,
+                            &self.watchdog_state,
+                            &self.limits,
+                            &mut self.needs_rebuild,
+                        )
+                    } else {
+                        Ok(last_out)
+                    }
                 }
             }
         };
@@ -363,4 +422,35 @@ impl Drop for IsolateSlot {
         self.isolate
             .remove_near_heap_limit_callback(near_heap_limit_callback, self.heap_ctx_ptr as usize);
     }
+}
+
+fn fetch_external_script(scope: &mut v8::HandleScope, src: &str) -> Option<String> {
+    let (transport, base_url, ua) = scope.get_slot::<SessionState>().map(|s| {
+        (
+            Arc::clone(&s.transport),
+            s.current_url.clone(),
+            s.profile.user_agent.clone(),
+        )
+    })?;
+    let resolved = url::Url::parse(&base_url)
+        .ok()
+        .and_then(|b| b.join(src).ok())
+        .map(|u| u.to_string())
+        .unwrap_or_else(|| src.to_string());
+    let req = crate::net::NetRequest {
+        method: "GET".to_string(),
+        url: resolved,
+        headers: vec![
+            ("User-Agent".to_string(), ua),
+            ("Sec-Fetch-Dest".to_string(), "script".to_string()),
+        ],
+        body: None,
+    };
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
+    let resp = rt.block_on(transport.send(req, cancel)).ok()?;
+    Some(String::from_utf8_lossy(&resp.body).into_owned())
 }

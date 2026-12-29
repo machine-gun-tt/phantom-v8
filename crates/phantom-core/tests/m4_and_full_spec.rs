@@ -207,3 +207,80 @@ fn test_ruishu_fixture_cassette_valid_and_httponly_isolated() {
     assert_eq!(jar.header_for_url("https://fixture.local/api/token").unwrap().as_deref(), Some("__rs_ck=verified_tok"));
     let _t = CassetteTransport::new();
 }
+
+#[tokio::test]
+async fn test_v8_webgl_audio_subtle_location_lifecycle_and_trusted_drag() {
+    let pool = RuntimePool::new(1, 2).unwrap();
+    let profile = DeviceProfile::default();
+
+    // 1. WebGL + OfflineAudioContext + location/history + trusted drag
+    let html = r#"<!doctype html><html><head><script>
+        window.__events = [];
+        document.addEventListener('DOMContentLoaded', e => window.__events.push('dcl:' + e.isTrusted));
+        window.addEventListener('load', e => window.__events.push('load:' + e.isTrusted));
+        window.addEventListener('pageshow', e => window.__events.push('pageshow:' + e.isTrusted));
+    </script><script defer>window.__events.push('defer');</script></head><body><div id="btn"></div></body></html>"#;
+
+    let after_js = r#"
+        (async () => {
+            const c = document.createElement('canvas');
+            const gl = c.getContext('webgl');
+            const maxTex = gl.getParameter(0x0D33);
+            const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+            const renderer = gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL);
+
+            const ac = new OfflineAudioContext(1, 32, 48000);
+            const abuf = await ac.startRendering();
+            const ch0 = abuf.getChannelData(0);
+
+            const locSame = window.location === document.location;
+            history.pushState(null, '', '/pushed');
+            const pushedPath = window.location.pathname;
+
+            const btn = document.getElementById('btn');
+            let trustedMoves = 0;
+            btn.addEventListener('pointermove', e => { if (e.isTrusted === true) trustedMoves++; });
+            __phantomDispatchTrustedDrag(btn, 0, 0, 100, 10, 6);
+
+            const rawKey = new Uint8Array(16).fill(7);
+            const key = await crypto.subtle.importKey('raw', rawKey, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+            const iv = new Uint8Array(12).fill(3);
+            const plain = new TextEncoder().encode('hello-gcm');
+            const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, plain);
+            const dec = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, ct);
+            const decText = new TextDecoder().decode(new Uint8Array(dec));
+
+            return JSON.stringify({
+                maxTex,
+                hasRenderer: renderer.length > 0,
+                audioLen: ch0.length,
+                locSame,
+                pushedPath,
+                trustedMoves,
+                decText,
+                events: window.__events
+            });
+        })()
+    "#;
+
+    let out = pool
+        .load_html_async(html.to_string(), Some(after_js.to_string()), profile)
+        .await
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["maxTex"], 16384.0);
+    assert_eq!(v["hasRenderer"], true);
+    assert_eq!(v["audioLen"], 32);
+    assert_eq!(v["locSame"], true);
+    assert_eq!(v["pushedPath"], "/pushed");
+    assert_eq!(v["trustedMoves"], 6);
+    assert_eq!(v["decText"], "hello-gcm");
+    assert_eq!(
+        v["events"],
+        serde_json::json!(["defer", "dcl:true", "load:true", "pageshow:true"])
+    );
+
+    let r1 = phantom_core::runtime::snapshot::get_recipe_snapshot(OsKind::Windows, "demo_recipe").unwrap();
+    let r2 = phantom_core::runtime::snapshot::get_recipe_snapshot(OsKind::Windows, "demo_recipe").unwrap();
+    assert_eq!(r1.len(), r2.len());
+}

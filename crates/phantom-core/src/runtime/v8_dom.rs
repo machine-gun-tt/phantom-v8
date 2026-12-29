@@ -541,6 +541,14 @@ fn canvas_get_context(
         .to_string(scope)
         .map(|s| s.to_rust_string_lossy(scope))
         .unwrap_or_default();
+    if kind == "webgl" || kind == "webgl2" || kind == "experimental-webgl" {
+        if let Some(gl) = crate::runtime::v8_m4::create_webgl_context(scope) {
+            rv.set(gl.into());
+        } else {
+            rv.set(v8::null(scope).into());
+        }
+        return;
+    }
     if kind != "2d" {
         rv.set(v8::null(scope).into());
         return;

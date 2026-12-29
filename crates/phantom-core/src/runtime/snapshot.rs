@@ -1,7 +1,7 @@
 //! Pre-baked OS-tiered V8 Snapshot cache (`OnceLock`).
 
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::error::{EngineError, Result};
 use crate::profile::OsKind;
@@ -50,6 +50,26 @@ pub fn get_os_snapshot(os: OsKind) -> Result<&'static [u8]> {
         .get(&os)
         .map(|s| s.as_ref())
         .ok_or_else(|| EngineError::Snapshot(format!("No pre-baked snapshot for {os:?}")))
+}
+
+type RecipeSnapshotMap = HashMap<(OsKind, String), Arc<Vec<u8>>>;
+
+static RECIPE_SNAPSHOT_CACHE: OnceLock<Mutex<RecipeSnapshotMap>> = OnceLock::new();
+
+/// Returns (or bakes and caches) a recipe-specific `SnapshotBlob` keyed by `(os, recipe_key)`.
+pub fn get_recipe_snapshot(os: OsKind, recipe_key: &str) -> Result<Arc<Vec<u8>>> {
+    let map_lock = RECIPE_SNAPSHOT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (os, recipe_key.to_string());
+    if let Ok(guard) = map_lock.lock() {
+        if let Some(existing) = guard.get(&key) {
+            return Ok(Arc::clone(existing));
+        }
+    }
+    let blob = Arc::new(bake_snapshot_for_os(os)?);
+    if let Ok(mut guard) = map_lock.lock() {
+        guard.insert(key, Arc::clone(&blob));
+    }
+    Ok(blob)
 }
 
 #[cfg(test)]

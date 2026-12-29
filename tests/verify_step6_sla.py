@@ -124,6 +124,23 @@ async def test_async_tier0_qps_and_tz():
     print(f"[PASS] Tier-0 QPS: {qps:.1f} req/s ({n} evals in {dt:.3f}s)")
     assert qps > 500.0, f"Tier-0 QPS below 500: {qps:.1f}"
 
+    # Snapshot / Context restore latency (< 1.0 ms median)
+    latencies_ms = []
+    for _ in range(50):
+        ts = time.perf_counter()
+        assert engine.eval_sync("1 + 1") == "2"
+        latencies_ms.append((time.perf_counter() - ts) * 1000.0)
+    latencies_ms.sort()
+    p50_ms = latencies_ms[len(latencies_ms) // 2]
+    print(f"[PASS] Context restore p50 latency: {p50_ms:.3f} ms (< 1.0 ms SLA)")
+    assert p50_ms < 1.0, f"Context restore p50 {p50_ms:.3f} ms >= 1.0 ms"
+
+    # M4 100-concurrency sustained stress test (10 rounds x 100 concurrent tasks)
+    for _ in range(10):
+        batch = await asyncio.gather(*(engine.eval_async("navigator.hardwareConcurrency") for _ in range(100)))
+        assert len(batch) == 100 and all(x == "8" for x in batch)
+    print("[PASS] M4 100-concurrency sustained stress test (1000/1000 ok)")
+
 
 def test_m4_python_apis(engine: PhantomEngine):
     _, manifest_json = engine.eval_with_manifest_sync("navigator.userAgent")

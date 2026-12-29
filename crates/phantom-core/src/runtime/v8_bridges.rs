@@ -195,6 +195,9 @@ fn install_crypto_bridges(scope: &mut v8::HandleScope, global: v8::Local<v8::Obj
         set_native_fn(scope, subtle_obj, "importKey", native_subtle_import_key);
         set_native_fn(scope, subtle_obj, "sign", native_subtle_sign);
         set_native_fn(scope, subtle_obj, "verify", native_subtle_verify);
+        set_native_fn(scope, subtle_obj, "encrypt", native_subtle_encrypt);
+        set_native_fn(scope, subtle_obj, "decrypt", native_subtle_decrypt);
+        set_native_fn(scope, subtle_obj, "deriveBits", native_subtle_derive_bits);
         if let Some(subtle_key) = v8::String::new(scope, "subtle") {
             crypto_obj.define_own_property(
                 scope,
@@ -552,4 +555,164 @@ fn extract_raw_key(scope: &mut v8::HandleScope, val: v8::Local<v8::Value>) -> Op
     let k = v8::String::new(scope, "_raw")?;
     let v = obj.get(scope, k.into())?;
     extract_bytes(scope, v)
+}
+
+fn extract_obj_bytes(scope: &mut v8::HandleScope, obj: v8::Local<v8::Object>, prop: &str) -> Option<Vec<u8>> {
+    let k = v8::String::new(scope, prop)?;
+    let v = obj.get(scope, k.into())?;
+    extract_bytes(scope, v)
+}
+
+fn native_subtle_encrypt(
+    scope: &mut v8::HandleScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    if !check_brand(scope, args.this(), BrandTag::SubtleCrypto) {
+        return;
+    }
+    let Some(resolver) = v8::PromiseResolver::new(scope) else {
+        return;
+    };
+    let alg_name = resolve_algorithm_name(scope, args.get(0)).to_ascii_uppercase();
+    let alg_obj = v8::Local::<v8::Object>::try_from(args.get(0)).ok();
+    let key = extract_raw_key(scope, args.get(1));
+    let data = extract_bytes(scope, args.get(2));
+
+    let res = match (alg_name.as_str(), alg_obj, key, data) {
+        ("AES-GCM", Some(ao), Some(k), Some(d)) => {
+            let iv = extract_obj_bytes(scope, ao, "iv").unwrap_or_default();
+            let aad = extract_obj_bytes(scope, ao, "additionalData").unwrap_or_default();
+            crypto::subtle_aes_gcm_encrypt(&k, &iv, &aad, &d)
+        }
+        ("AES-CBC", Some(ao), Some(k), Some(d)) => {
+            let iv = extract_obj_bytes(scope, ao, "iv").unwrap_or_default();
+            crypto::subtle_aes_cbc_encrypt(&k, &iv, &d)
+        }
+        ("AES-CTR", Some(ao), Some(k), Some(d)) => {
+            let ctr = extract_obj_bytes(scope, ao, "counter").unwrap_or_default();
+            crypto::subtle_aes_ctr_crypt(&k, &ctr, &d)
+        }
+        _ => Err(crate::error::EngineError::InvalidArgument(format!(
+            "Unsupported or invalid encrypt algorithm: {alg_name}"
+        ))),
+    };
+
+    match res {
+        Ok(ct) => {
+            if let Some(ab) = make_array_buffer(scope, &ct) {
+                resolver.resolve(scope, ab.into());
+            }
+        }
+        Err(e) => {
+            if let Some(msg) = v8::String::new(scope, &e.to_string()) {
+                let err = v8::Exception::type_error(scope, msg);
+                resolver.reject(scope, err);
+            }
+        }
+    }
+    rv.set(resolver.get_promise(scope).into());
+}
+
+fn native_subtle_decrypt(
+    scope: &mut v8::HandleScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    if !check_brand(scope, args.this(), BrandTag::SubtleCrypto) {
+        return;
+    }
+    let Some(resolver) = v8::PromiseResolver::new(scope) else {
+        return;
+    };
+    let alg_name = resolve_algorithm_name(scope, args.get(0)).to_ascii_uppercase();
+    let alg_obj = v8::Local::<v8::Object>::try_from(args.get(0)).ok();
+    let key = extract_raw_key(scope, args.get(1));
+    let data = extract_bytes(scope, args.get(2));
+
+    let res = match (alg_name.as_str(), alg_obj, key, data) {
+        ("AES-GCM", Some(ao), Some(k), Some(d)) => {
+            let iv = extract_obj_bytes(scope, ao, "iv").unwrap_or_default();
+            let aad = extract_obj_bytes(scope, ao, "additionalData").unwrap_or_default();
+            crypto::subtle_aes_gcm_decrypt(&k, &iv, &aad, &d)
+        }
+        ("AES-CBC", Some(ao), Some(k), Some(d)) => {
+            let iv = extract_obj_bytes(scope, ao, "iv").unwrap_or_default();
+            crypto::subtle_aes_cbc_decrypt(&k, &iv, &d)
+        }
+        ("AES-CTR", Some(ao), Some(k), Some(d)) => {
+            let ctr = extract_obj_bytes(scope, ao, "counter").unwrap_or_default();
+            crypto::subtle_aes_ctr_crypt(&k, &ctr, &d)
+        }
+        _ => Err(crate::error::EngineError::InvalidArgument(format!(
+            "Unsupported or invalid decrypt algorithm: {alg_name}"
+        ))),
+    };
+
+    match res {
+        Ok(pt) => {
+            if let Some(ab) = make_array_buffer(scope, &pt) {
+                resolver.resolve(scope, ab.into());
+            }
+        }
+        Err(e) => {
+            if let Some(msg) = v8::String::new(scope, &e.to_string()) {
+                let err = v8::Exception::type_error(scope, msg);
+                resolver.reject(scope, err);
+            }
+        }
+    }
+    rv.set(resolver.get_promise(scope).into());
+}
+
+fn native_subtle_derive_bits(
+    scope: &mut v8::HandleScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    if !check_brand(scope, args.this(), BrandTag::SubtleCrypto) {
+        return;
+    }
+    let Some(resolver) = v8::PromiseResolver::new(scope) else {
+        return;
+    };
+    let alg_name = resolve_algorithm_name(scope, args.get(0)).to_ascii_uppercase();
+    let alg_obj = v8::Local::<v8::Object>::try_from(args.get(0)).ok();
+    let key = extract_raw_key(scope, args.get(1));
+    let length_bits = args.get(2).uint32_value(scope).unwrap_or(256) as usize;
+    let out_bytes = length_bits / 8;
+
+    let res = match (alg_name.as_str(), alg_obj, key) {
+        ("PBKDF2", Some(ao), Some(k)) => {
+            let salt = extract_obj_bytes(scope, ao, "salt").unwrap_or_default();
+            let iters = v8::String::new(scope, "iterations")
+                .and_then(|ik| ao.get(scope, ik.into()))
+                .and_then(|v| v.uint32_value(scope))
+                .unwrap_or(1000);
+            crypto::subtle_pbkdf2_sha256(&k, &salt, iters, out_bytes)
+        }
+        ("HKDF", Some(ao), Some(k)) => {
+            let salt = extract_obj_bytes(scope, ao, "salt").unwrap_or_default();
+            let info = extract_obj_bytes(scope, ao, "info").unwrap_or_default();
+            crypto::subtle_hkdf_sha256(&k, &salt, &info, out_bytes)
+        }
+        _ => Err(crate::error::EngineError::InvalidArgument(format!(
+            "Unsupported deriveBits algorithm: {alg_name}"
+        ))),
+    };
+
+    match res {
+        Ok(bits) => {
+            if let Some(ab) = make_array_buffer(scope, &bits) {
+                resolver.resolve(scope, ab.into());
+            }
+        }
+        Err(e) => {
+            if let Some(msg) = v8::String::new(scope, &e.to_string()) {
+                let err = v8::Exception::type_error(scope, msg);
+                resolver.reject(scope, err);
+            }
+        }
+    }
+    rv.set(resolver.get_promise(scope).into());
 }
