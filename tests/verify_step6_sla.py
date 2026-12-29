@@ -1,7 +1,12 @@
 import asyncio
 import json
 import time
-from phantom_v8 import PhantomEngine, engine_version
+from phantom_v8 import (
+    PhantomEngine,
+    derive_profile_from_archetype,
+    engine_version,
+    synthesize_drag_json,
+)
 
 
 def test_sync_and_version():
@@ -120,11 +125,30 @@ async def test_async_tier0_qps_and_tz():
     assert qps > 500.0, f"Tier-0 QPS below 500: {qps:.1f}"
 
 
+def test_m4_python_apis(engine: PhantomEngine):
+    _, manifest_json = engine.eval_with_manifest_sync("navigator.userAgent")
+    manifest = json.loads(manifest_json)
+    assert len(manifest["touched_api_ids"]) >= 1, manifest
+
+    engine.enable_canary_from_manifest(manifest_json)
+    engine.eval_sync("navigator.platform")
+    alerts = engine.poll_canary_alerts()
+    assert len(alerts) >= 1, "Expected Canary alert on newly touched API"
+
+    evts = json.loads(synthesize_drag_json(0.0, 0.0, 120.0, 10.0, steps=10, duration_ms=200.0, seed=7))
+    assert len(evts) >= 15 and all(e["is_trusted"] for e in evts)
+
+    ua, seed = derive_profile_from_archetype("profiles/archetypes/win11_chrome135.json", "198.51.100.1")
+    assert "Windows" in ua and seed > 0
+    print("[PASS] M4 Python APIs (manifest, canary, behavior synthesizer, archetype)")
+
+
 def main():
     test_sync_and_version()
     engine = PhantomEngine(workers=2, slots_per_worker=4)
     test_webidl_five_items(engine)
     test_security_gates(engine)
+    test_m4_python_apis(engine)
     asyncio.run(test_async_tier0_qps_and_tz())
     print("\nALL STEP 6 SLA & SECURITY GATES PASSED!")
 

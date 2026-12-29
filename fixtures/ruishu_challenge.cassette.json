@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "recorded_epoch_ms": 1735344000000,
+  "entry_url": "https://fixture.local/challenge",
+  "entries": [
+    {
+      "method": "GET",
+      "url": "https://fixture.local/challenge",
+      "status": 200,
+      "headers": {
+        "content-type": "text/html; charset=utf-8"
+      },
+      "body": "<!doctype html><html><head><meta id=\"rs_meta\" content=\"seed123\"><script>window.__rs_ready = document.readyState; var m = document.getElementById('rs_meta'); window.__meta_val = m ? m.getAttribute('content') : ''; if (m) m.parentNode.removeChild(m); document.write('<div id=\"written\">ok</div>'); var x = new XMLHttpRequest(); x.open('GET', 'https://fixture.local/api/token', false); x.send(); window.__token = JSON.parse(x.responseText).token;</script></head><body><div id=\"tail\">done</div></body></html>"
+    },
+    {
+      "method": "GET",
+      "url": "https://fixture.local/api/token",
+      "status": 200,
+      "headers": {
+        "content-type": "application/json",
+        "set-cookie": "__rs_ck=verified_tok; Path=/; HttpOnly"
+      },
+      "body": "{\"token\":\"rs_verified_99\"}"
+    }
+  ]
+}

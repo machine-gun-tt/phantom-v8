@@ -85,6 +85,9 @@ impl IsolateSlot {
             near_heap_limit_callback,
             heap_ctx_ptr as *mut c_void,
         );
+        isolate.set_host_import_module_dynamically_callback(
+            crate::runtime::blob::host_import_module_dynamically,
+        );
 
         let mut session_state = SessionState::new(Arc::new(profile.clone()));
         session_state.watchdog_state = Some(Arc::clone(&watchdog_state));
@@ -127,14 +130,22 @@ impl IsolateSlot {
     }
 
     /// Evaluates JavaScript in a fresh, isolated `v8::Context` created from the pre-baked
-    /// Snapshot, ensuring zero cross-request state or prototype pollution.
-    pub fn eval_stateless(&mut self, code: &str, profile: &Arc<DeviceProfile>) -> Result<String> {
+    /// Snapshot, returning `(output, TargetManifest)` and notifying `canary` if provided.
+    pub fn eval_stateless_with_manifest(
+        &mut self,
+        code: &str,
+        profile: &Arc<DeviceProfile>,
+        canary: Option<&crate::runtime::canary::SharedCanary>,
+    ) -> Result<(String, crate::runtime::canary::TargetManifest)> {
         self.ab_state
             .set_limit_bytes(profile.limits.max_array_buffer_bytes);
         self.limits = profile.limits;
 
         let guard = IsolateEnterGuard::new(&mut self.isolate);
-        guard.0.set_slot(SessionState::new(Arc::clone(profile)));
+        let mut st = SessionState::new(Arc::clone(profile));
+        st.watchdog_state = Some(Arc::clone(&self.watchdog_state));
+        st.canary = canary.cloned();
+        guard.0.set_slot(st);
         self.watchdog_state
             .begin_exec(profile.limits.max_exec_duration());
 
@@ -155,8 +166,37 @@ impl IsolateSlot {
         };
 
         self.watchdog_state.end_exec();
+        let manifest = guard
+            .0
+            .get_slot::<SessionState>()
+            .map(|s| {
+                if let Some(c) = canary {
+                    c.check_and_notify(&s.touch_bits, &s.missing_apis);
+                }
+                crate::runtime::canary::TargetManifest::from_session(
+                    profile.os,
+                    profile.user_agent.clone(),
+                    &s.touch_bits,
+                    s.missing_apis.clone(),
+                )
+            })
+            .unwrap_or_else(|| {
+                crate::runtime::canary::TargetManifest::from_session(
+                    profile.os,
+                    profile.user_agent.clone(),
+                    &crate::runtime::trampoline::TouchBitmap::default(),
+                    Vec::new(),
+                )
+            });
         drop(guard);
-        res
+        res.map(|out| (out, manifest))
+    }
+
+    /// Evaluates JavaScript in a fresh, isolated `v8::Context` created from the pre-baked
+    /// Snapshot, ensuring zero cross-request state or prototype pollution.
+    pub fn eval_stateless(&mut self, code: &str, profile: &Arc<DeviceProfile>) -> Result<String> {
+        self.eval_stateless_with_manifest(code, profile, None)
+            .map(|(out, _)| out)
     }
 
     /// Loads HTML using `StreamingHtmlParser`, pausing on each `<script>` to execute it

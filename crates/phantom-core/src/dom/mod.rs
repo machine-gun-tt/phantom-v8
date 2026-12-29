@@ -1,3 +1,4 @@
+pub mod behavior;
 pub mod parser;
 pub mod selector;
 
@@ -22,10 +23,21 @@ pub enum CompletionPolicy {
     CustomFlag(String),
 }
 
+/// Shadow DOM encapsulation mode (`open` / `closed`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShadowMode {
+    Open,
+    Closed,
+}
+
 /// Node payload inside the Arena DOM.
 #[derive(Debug, Clone)]
 pub enum NodeData {
     Document,
+    ShadowRoot {
+        mode: ShadowMode,
+        host: NodeKey,
+    },
     Element {
         tag_name: String,
         attributes: Vec<(String, String)>,
@@ -109,6 +121,7 @@ pub struct DomArena {
     pub ready_state: String,
     pub current_script: Option<NodeKey>,
     pub wrappers: SecondaryMap<NodeKey, v8::Global<v8::Object>>,
+    pub shadow_roots: SecondaryMap<NodeKey, NodeKey>,
     pub local_storage: StorageQuota,
     pub session_storage: StorageQuota,
 }
@@ -123,8 +136,34 @@ impl DomArena {
             ready_state: "loading".to_string(),
             current_script: None,
             wrappers: SecondaryMap::new(),
+            shadow_roots: SecondaryMap::new(),
             local_storage: StorageQuota::new(5 * 1024 * 1024),
             session_storage: StorageQuota::new(5 * 1024 * 1024),
+        }
+    }
+
+    /// Attaches a ShadowRoot (`open` or `closed`) to `host`, returning `Err` if already attached.
+    pub fn attach_shadow(&mut self, host: NodeKey, mode: ShadowMode) -> Result<NodeKey, &'static str> {
+        if self.shadow_roots.contains_key(host) {
+            return Err("NotSupportedError: Shadow root already attached");
+        }
+        if !matches!(self.nodes.get(host).map(|n| &n.data), Some(NodeData::Element { .. })) {
+            return Err("NotSupportedError: Only Element nodes can host a ShadowRoot");
+        }
+        let sr = self.nodes.insert(DomNode::new(NodeData::ShadowRoot { mode, host }));
+        self.shadow_roots.insert(host, sr);
+        Ok(sr)
+    }
+
+    /// Returns the public `ShadowRoot` if `mode == ShadowMode::Open`.
+    pub fn open_shadow_root(&self, host: NodeKey) -> Option<NodeKey> {
+        let sr = *self.shadow_roots.get(host)?;
+        match self.nodes.get(sr)?.data {
+            NodeData::ShadowRoot {
+                mode: ShadowMode::Open,
+                ..
+            } => Some(sr),
+            _ => None,
         }
     }
 

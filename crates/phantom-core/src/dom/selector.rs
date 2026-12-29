@@ -380,7 +380,7 @@ fn matches_simple(arena: &DomArena, node: NodeKey, sel: &SimpleSelector) -> bool
         return false;
     };
     if let Some(t) = &sel.tag {
-        if t != tag_name {
+        if t != "*" && t != tag_name {
             return false;
         }
     }

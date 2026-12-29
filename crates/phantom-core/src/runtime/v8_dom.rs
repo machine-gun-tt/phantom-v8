@@ -58,6 +58,7 @@ pub fn wrap_node<'s>(
     set_fn(scope, obj, "querySelectorAll", elem_query_selector_all);
     set_fn(scope, obj, "getContext", canvas_get_context);
     set_fn(scope, obj, "toDataURL", canvas_to_data_url);
+    crate::runtime::v8_m4::attach_m4_element_methods(scope, obj);
 
     let global_ref = v8::Global::new(scope, obj);
     if let Some(state) = scope.get_slot_mut::<SessionState>() {

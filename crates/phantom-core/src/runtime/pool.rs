@@ -10,6 +10,7 @@ use tokio::sync::oneshot;
 
 use crate::error::{EngineError, Result};
 use crate::profile::DeviceProfile;
+use crate::runtime::canary::{SharedCanary, TargetManifest};
 use crate::runtime::isolate_slot::IsolateSlot;
 use crate::runtime::watchdog::WatchdogState;
 
@@ -18,7 +19,8 @@ struct EvalJob {
     html: Option<String>,
     code: Option<String>,
     profile: Arc<DeviceProfile>,
-    reply: oneshot::Sender<Result<String>>,
+    reply: oneshot::Sender<Result<(String, Option<TargetManifest>)>>,
+    want_manifest: bool,
 }
 
 type WatchEntry = (Arc<WatchdogState>, v8::IsolateHandle);
@@ -30,6 +32,7 @@ pub struct RuntimePool {
     shutdown: Arc<AtomicBool>,
     workers: Vec<JoinHandle<()>>,
     watchdog: Option<JoinHandle<()>>,
+    canary: Arc<Mutex<Option<SharedCanary>>>,
     #[cfg(test)]
     watch_table: WatchTable,
 }
@@ -45,11 +48,13 @@ impl RuntimePool {
 
         let total_slots = num_workers * slots_per_worker;
         let watch_table: WatchTable = Arc::new(Mutex::new(vec![None; total_slots]));
+        let canary_slot: Arc<Mutex<Option<SharedCanary>>> = Arc::new(Mutex::new(None));
 
         let mut workers = Vec::with_capacity(num_workers);
         for worker_id in 0..num_workers {
             let rx = rx.clone();
             let watch_table = Arc::clone(&watch_table);
+            let canary_ref = Arc::clone(&canary_slot);
 
             let handle = thread::Builder::new()
                 .name(format!("phantom-v8-worker-{worker_id}"))
@@ -103,12 +108,24 @@ impl RuntimePool {
                             continue;
                         };
 
+                        let canary_active = canary_ref.lock().ok().and_then(|g| g.clone());
                         let res = match (&job.html, &job.code) {
-                            (Some(html), after) => {
-                                slot.load_html_stateless(html, after.as_deref(), &job.profile)
+                            (Some(html), after) => slot
+                                .load_html_stateless(html, after.as_deref(), &job.profile)
+                                .map(|s| (s, None)),
+                            (None, Some(code)) => {
+                                if job.want_manifest || canary_active.is_some() {
+                                    slot.eval_stateless_with_manifest(
+                                        code,
+                                        &job.profile,
+                                        canary_active.as_ref(),
+                                    )
+                                    .map(|(s, m)| (s, Some(m)))
+                                } else {
+                                    slot.eval_stateless(code, &job.profile).map(|s| (s, None))
+                                }
                             }
-                            (None, Some(code)) => slot.eval_stateless(code, &job.profile),
-                            (None, None) => Ok(String::new()),
+                            (None, None) => Ok((String::new(), None)),
                         };
                         if slot.needs_rebuild() {
                             slots[local_idx] = None;
@@ -155,9 +172,17 @@ impl RuntimePool {
             shutdown,
             workers,
             watchdog,
+            canary: canary_slot,
             #[cfg(test)]
             watch_table,
         })
+    }
+
+    /// Configures or clears the lock-free `CanaryMonitor` for drift detection.
+    pub fn set_canary(&self, canary: Option<SharedCanary>) {
+        if let Ok(mut guard) = self.canary.lock() {
+            *guard = canary;
+        }
     }
 
     /// Evaluates JavaScript asynchronously on the pool and awaits the result.
@@ -171,10 +196,38 @@ impl RuntimePool {
             code: Some(code),
             profile: Arc::new(profile),
             reply: reply_tx,
+            want_manifest: false,
         })
         .map_err(|_| EngineError::Cancelled)?;
 
-        reply_rx.await.map_err(|_| EngineError::Cancelled)?
+        reply_rx.await.map_err(|_| EngineError::Cancelled)?.map(|(s, _)| s)
+    }
+
+    /// Evaluates JavaScript in trace/manifest mode and returns `(result, TargetManifest)`.
+    pub async fn eval_with_manifest(
+        &self,
+        code: String,
+        mut profile: DeviceProfile,
+    ) -> Result<(String, TargetManifest)> {
+        profile.trace_mode = true;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let Some(tx) = &self.tx else {
+            return Err(EngineError::SessionClosed);
+        };
+        tx.send(EvalJob {
+            html: None,
+            code: Some(code),
+            profile: Arc::new(profile),
+            reply: reply_tx,
+            want_manifest: true,
+        })
+        .map_err(|_| EngineError::Cancelled)?;
+
+        let (out, manifest_opt) = reply_rx.await.map_err(|_| EngineError::Cancelled)??;
+        let manifest = manifest_opt.ok_or_else(|| {
+            EngineError::Internal("Manifest missing from eval_with_manifest".into())
+        })?;
+        Ok((out, manifest))
     }
 
     /// Loads HTML with streaming `<script>` execution and optional trailing JS evaluation.
@@ -193,10 +246,11 @@ impl RuntimePool {
             code: after_js,
             profile: Arc::new(profile),
             reply: reply_tx,
+            want_manifest: false,
         })
         .map_err(|_| EngineError::Cancelled)?;
 
-        reply_rx.await.map_err(|_| EngineError::Cancelled)?
+        reply_rx.await.map_err(|_| EngineError::Cancelled)?.map(|(s, _)| s)
     }
 }
 

@@ -34,6 +34,16 @@ pub struct SecurityLimits {
     pub max_storage_bytes_per_origin: usize,
     /// Maximum `URL.createObjectURL` blob store bytes per session (default: 32 MiB).
     pub max_blob_store_bytes: usize,
+    /// Maximum concurrent `Web Worker`s per session (default: 4).
+    pub max_workers_per_session: usize,
+    /// Maximum sub-`iframe` Realms per session (default: 8).
+    pub max_iframes_per_session: usize,
+    /// Maximum unique trace events in `mode="trace"` ring buffer (default: 10_000).
+    pub max_trace_unique_events: usize,
+    /// Single network request timeout in milliseconds (default: 12_000 ms).
+    pub net_request_timeout_ms: u64,
+    /// Session wall-clock hard timeout in milliseconds (default: 25_000 ms).
+    pub session_wall_timeout_ms: u64,
 }
 
 impl SecurityLimits {
@@ -70,6 +80,11 @@ impl Default for SecurityLimits {
             max_canvas_bytes: 32 * 1024 * 1024,
             max_storage_bytes_per_origin: 5 * 1024 * 1024,
             max_blob_store_bytes: 32 * 1024 * 1024,
+            max_workers_per_session: 4,
+            max_iframes_per_session: 8,
+            max_trace_unique_events: 10_000,
+            net_request_timeout_ms: 12_000,
+            session_wall_timeout_ms: 25_000,
         }
     }
 }

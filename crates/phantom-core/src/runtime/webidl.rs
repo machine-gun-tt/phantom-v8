@@ -10,11 +10,14 @@ use crate::clock::SessionClock;
 use crate::dom::{DomArena, NodeKey};
 use crate::net::{CassetteTransport, CookieJar, Transport};
 use crate::profile::DeviceProfile;
+use crate::runtime::blob::BlobURLStore;
+use crate::runtime::canary::SharedCanary;
 use crate::runtime::trampoline::{
     throw_type_error, trampoline_ctor, trampoline_getter, trampoline_method, ApiId, TouchBitmap,
     TrampolineKind,
 };
 use crate::runtime::watchdog::WatchdogState;
+use crate::runtime::worker::WorkerManager;
 
 /// Brand tags stored in internal field 0 of WebIDL interface instances.
 #[repr(u32)]
@@ -51,12 +54,19 @@ pub struct SessionState {
     pub current_url: String,
     pub sync_xhr_sem: Arc<tokio::sync::Semaphore>,
     pub watchdog_state: Option<Arc<WatchdogState>>,
+    pub blobs: BlobURLStore,
+    pub workers: WorkerManager,
+    pub iframe_contexts: Vec<(NodeKey, v8::Global<v8::Context>)>,
+    pub iframe_microtask_queues: Vec<v8::UniqueRef<v8::MicrotaskQueue>>,
+    pub canary: Option<SharedCanary>,
 }
 
 impl SessionState {
     pub fn new(profile: Arc<DeviceProfile>) -> Self {
         let clock = Arc::new(SessionClock::new(profile.clock_mode));
         let max_sync = profile.limits.max_sync_xhr_concurrency.max(1);
+        let max_blobs = profile.limits.max_blob_store_bytes;
+        let max_workers = profile.limits.max_workers_per_session;
         Self {
             profile,
             clock,
@@ -71,6 +81,11 @@ impl SessionState {
             current_url: "https://example.com/".to_string(),
             sync_xhr_sem: Arc::new(tokio::sync::Semaphore::new(max_sync)),
             watchdog_state: None,
+            blobs: BlobURLStore::new(max_blobs),
+            workers: WorkerManager::new(max_workers),
+            iframe_contexts: Vec::new(),
+            iframe_microtask_queues: Vec::new(),
+            canary: None,
         }
     }
 }
@@ -522,4 +537,5 @@ pub fn attach_webidl_context_instances(scope: &mut v8::HandleScope) {
     bind_global_fn(scope, global, "atob", crate::runtime::webidl_binder::native_atob);
 
     crate::runtime::v8_bridges::install_runtime_bridges(scope, global);
+    crate::runtime::v8_m4::install_m4_globals(scope, global);
 }

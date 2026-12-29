@@ -16,3 +16,5 @@ phantom-core = { path = "../phantom-core" }
 pyo3 = { version = "0.24", features = ["extension-module"] }
 pyo3-async-runtimes = { version = "0.24", features = ["tokio-runtime"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+crossbeam-channel = "0.5"
+serde_json = "1"

@@ -9,6 +9,7 @@ pub mod limits;
 pub mod mathk_bridge;
 pub mod net;
 pub mod profile;
+pub mod render;
 pub mod runtime;
 
 pub use error::{EngineError, Result};
