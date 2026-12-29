@@ -7,3 +7,6 @@ __pycache__/
 .venv/
 
 DEVELOPMENT_SPEC.md
+assets/fonts/**/*.ttf
+assets/fonts/**/*.otf
+assets/fonts/**/*.ttc

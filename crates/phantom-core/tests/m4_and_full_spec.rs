@@ -64,7 +64,20 @@ fn test_m3_render_fonts_layout_webgl_audio_and_archetype() {
     // Isolated font registry (never calls load_system_fonts)
     let fonts = FontRegistry::load_isolated(&root.join("assets/fonts"), OsKind::Windows);
     assert_eq!(fonts.os_dir_name(), "win11");
-    assert_eq!(fonts.face_count(), 0);
+    let has_local_fonts = std::fs::read_dir(root.join("assets/fonts/win11"))
+        .ok()
+        .map(|rd| {
+            rd.flatten().any(|e| {
+                matches!(
+                    e.path().extension().and_then(|s| s.to_str()),
+                    Some("ttf" | "otf" | "ttc")
+                )
+            })
+        })
+        .unwrap_or(false);
+    if has_local_fonts {
+        assert!(fonts.face_count() > 0);
+    }
 
     // WebGL 150+ params
     let gl = WebGlProfile::for_os(OsKind::Windows);

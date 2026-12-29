@@ -70,6 +70,16 @@ let profile = DeviceProfile::default();
 let result = pool.eval_with_profile(&profile, "1 + 1")?;
 ```
 
+## 隔离字体库配置 (`assets/fonts/`)
+
+为保证 Windows 与 Linux 渲染逐字节一致，`FontRegistry` 严格禁用宿主机系统字体加载（永不调用 `load_system_fonts()`），仅从仓库下的 OS 隔离目录读取字体文件：
+
+- `assets/fonts/win11/`
+- `assets/fonts/win10/`
+- `assets/fonts/macos/`
+
+出于字体版权合规要求，本仓库不随代码分发字体二进制文件（`.gitignore` 已自动忽略 `assets/fonts/**/*.{ttf,otf,ttc}`）。部署或本地开发时，请按需将本机或已获授权的 `.ttf` / `.otf` 字体文件（例如 Windows 下的 `arial.ttf`、`segoeui.ttf`、`times.ttf`、`cour.ttf`、`consola.ttf`）拷贝至对应 OS 目录即可，引擎会自动加载。
+
 ## 开源协议
 
 MIT / Apache-2.0
